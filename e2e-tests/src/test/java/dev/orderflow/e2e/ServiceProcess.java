@@ -54,6 +54,7 @@ class ServiceProcess {
                 .redirectErrorStream(true)
                 .redirectOutput(ProcessBuilder.Redirect.appendTo(log));
         builder.environment().putAll(Map.of(
+                "SAGA_STEP_TIMEOUT", "2m", // longer than the restarts in these tests take
                 "SERVER_PORT", String.valueOf(port),
                 "DB_URL", Infrastructure.POSTGRES.getJdbcUrl(),
                 "KAFKA_BOOTSTRAP_SERVERS", Infrastructure.KAFKA.getBootstrapServers()));

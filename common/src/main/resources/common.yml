@@ -1,0 +1,40 @@
+# Settings shared by all services. Each application.yml imports this file.
+spring:
+  jpa:
+    open-in-view: false          # no lazy loading outside a transaction
+    hibernate:
+      ddl-auto: validate         # Flyway owns the schema; Hibernate only checks it matches
+  mvc:
+    problemdetails:
+      enabled: true
+  task:
+    scheduling:
+      pool:
+        size: 2                  # so a slow outbox run cannot delay the saga timeouts
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      acks: all
+      properties:
+        # Give up on a send after 10s. The outbox still has the message and tries again.
+        delivery.timeout.ms: 10000
+        request.timeout.ms: 5000
+        max.block.ms: 10000
+    consumer:
+      group-id: ${spring.application.name}
+      auto-offset-reset: earliest
+      properties:
+        # A crashed consumer keeps its partitions until this expires. The default is 45s, which
+        # would hold up its orders for that long. Lower values risk false alarms during long pauses.
+        session.timeout.ms: 10000
+        heartbeat.interval.ms: 3000
+    listener:
+      concurrency: 3             # one thread per partition
+      ack-mode: record           # commit the offset after each processed message
+
+orderflow:
+  outbox:
+    poll-interval: 200ms
+  retry:                         # waits 1s, 2s, 4s, then the message goes to the dead-letter topic
+    initial-interval: 1s
+    max-retries: 3

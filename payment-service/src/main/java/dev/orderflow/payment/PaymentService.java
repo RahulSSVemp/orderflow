@@ -24,10 +24,10 @@ public class PaymentService {
         this.provider = provider;
     }
 
-    public void charge(ChargePayment command) {
-        if (records.beginCharge(command.orderId(), command.amount())) {
+    public void charge(String messageId, ChargePayment command) {
+        if (records.beginCharge(messageId, command.orderId(), command.amount())) {
             ChargeResult result = provider.charge(command.orderId().toString(), command.amount());
-            records.finishCharge(command.orderId(), result);
+            records.finishCharge(messageId, command.orderId(), result);
         }
     }
 
@@ -35,8 +35,8 @@ public class PaymentService {
      * Always asks the provider, even if we have no record of a charge: when a charge got no answer,
      * only the provider knows whether money moved.
      */
-    public void cancel(CancelPayment command) {
+    public void cancel(String messageId, CancelPayment command) {
         provider.cancel(command.orderId().toString());
-        records.finishCancel(command.orderId());
+        records.finishCancel(messageId, command.orderId());
     }
 }

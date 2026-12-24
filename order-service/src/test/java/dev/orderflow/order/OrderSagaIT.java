@@ -28,8 +28,13 @@ import dev.orderflow.testsupport.Infrastructure;
 import dev.orderflow.testsupport.KafkaTestClient;
 import java.math.BigDecimal;
 import java.time.Duration;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.Executors;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -43,7 +48,11 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.client.RestTestClient;
 
 /** Real order-service, Postgres and Kafka. The test plays inventory-service and payment-service. */
-@SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT)
+@SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT, properties = {
+        "orderflow.retry.initial-interval=100ms",
+        "saga.check-interval=200ms",
+        "saga.step-timeout=5m" // tests that need a timeout move the deadline instead of waiting
+})
 class OrderSagaIT {
 
     @DynamicPropertySource
@@ -125,7 +134,7 @@ class OrderSagaIT {
         reply(stockReserved(order));
         paymentCommands(order.id(), 1);
 
-        saga.onPaymentTimeout(order.id());
+        expireDeadline(order.id());
 
         assertThat(paymentCommands(order.id(), 2).getLast()).isEqualTo(new CancelPayment(order.id()));
 
@@ -148,7 +157,7 @@ class OrderSagaIT {
         reply(new PaymentCharged(order.id()));
         awaitStatus(order.id(), OrderStatus.CONFIRMED);
 
-        saga.onPaymentTimeout(order.id());
+        saga.onTimeout(order.id());
 
         assertThat(sagaState(order.id())).isEqualTo("COMPLETED");
         assertThat(getOrder(order.id()).status()).isEqualTo(OrderStatus.CONFIRMED);
@@ -179,6 +188,121 @@ class OrderSagaIT {
     }
 
     @Test
+    void timedOutReservationIsReleasedEvenThoughWeDoNotKnowIfItHappened() {
+        OrderResponse order = createOrder(new CreateOrderRequest.Item("keyboard", 2));
+
+        expireDeadline(order.id());
+
+        assertThat(inventoryCommands(order.id(), 2).getLast()).isEqualTo(new ReleaseStock(order.id()));
+        reply(stockReserved(order)); // late: must not start a payment
+        reply(new StockReleased(order.id()));
+
+        OrderResponse cancelled = awaitStatus(order.id(), OrderStatus.CANCELLED);
+        assertThat(cancelled.cancellationReason()).isEqualTo("Stock reservation timed out");
+        assertThat(outboxCount(order.id(), Topics.PAYMENT_COMMANDS)).isZero();
+    }
+
+    @Test
+    void unansweredCompensationIsRepeatedThenFlaggedAndCanStillFinish() {
+        OrderResponse order = createOrder(new CreateOrderRequest.Item("keyboard", 2));
+        expireDeadline(order.id());
+        await().until(() -> sagaState(order.id()).equals("RELEASING_STOCK"));
+
+        for (int attempt = 1; attempt <= 5; attempt++) {
+            int expected = attempt;
+            expireDeadline(order.id());
+            await().until(() -> sagaColumn(order.id(), "compensation_attempts", Integer.class) == expected);
+        }
+        assertThat(sagaColumn(order.id(), "needs_attention", Boolean.class)).isFalse();
+        expireDeadline(order.id());
+        await().until(() -> sagaColumn(order.id(), "needs_attention", Boolean.class));
+
+        // One ReserveStock, the first ReleaseStock, and five repeats.
+        assertThat(outboxCount(order.id(), Topics.INVENTORY_COMMANDS)).isEqualTo(7);
+
+        reply(new StockReleased(order.id()));
+        awaitStatus(order.id(), OrderStatus.CANCELLED);
+        assertThat(sagaColumn(order.id(), "needs_attention", Boolean.class)).isFalse();
+    }
+
+    @Test
+    void sameReplyDeliveredTwiceIsHandledOnce() {
+        OrderResponse order = createOrder(new CreateOrderRequest.Item("keyboard", 2));
+        String messageId = UUID.randomUUID().toString();
+
+        kafka.send(Topics.INVENTORY_REPLIES, order.id(), messageId, stockReserved(order));
+        kafka.send(Topics.INVENTORY_REPLIES, order.id(), messageId, stockReserved(order));
+        reply(new PaymentCharged(order.id()));
+        paymentCommands(order.id(), 1);
+
+        assertThat(outboxCount(order.id(), Topics.PAYMENT_COMMANDS)).isEqualTo(1);
+    }
+
+    @Test
+    void orderIsAcceptedWhileKafkaIsDownAndContinuesWhenItIsBack() {
+        var docker = Infrastructure.KAFKA.getDockerClient();
+        String kafkaContainer = Infrastructure.KAFKA.getContainerId();
+        OrderResponse order;
+
+        docker.pauseContainerCmd(kafkaContainer).exec();
+        try {
+            order = createOrder(new CreateOrderRequest.Item("keyboard", 2));
+            assertThat(unpublishedCount(order.id())).isEqualTo(1);
+        } finally {
+            docker.unpauseContainerCmd(kafkaContainer).exec();
+        }
+
+        assertThat(inventoryCommands(order.id(), 1).getFirst()).isInstanceOf(ReserveStock.class);
+        await().until(() -> unpublishedCount(order.id()) == 0);
+    }
+
+    @Test
+    void repeatedRequestReturnsTheSameOrder() {
+        String key = UUID.randomUUID().toString();
+        CreateOrderRequest request = request(new CreateOrderRequest.Item("keyboard", 2));
+
+        OrderResponse first = createOrder(key, request);
+        OrderResponse second = createOrder(key, request);
+
+        assertThat(second.id()).isEqualTo(first.id());
+        assertThat(outboxCount(first.id(), Topics.INVENTORY_COMMANDS)).isEqualTo(1);
+    }
+
+    @Test
+    void identicalRequestsAtTheSameTimeCreateOneOrder() throws Exception {
+        String key = UUID.randomUUID().toString();
+        CreateOrderRequest request = request(new CreateOrderRequest.Item("keyboard", 2));
+        List<Callable<UUID>> calls = Collections.nCopies(20, () -> createOrder(key, request).id());
+
+        Set<UUID> orderIds = new HashSet<>();
+        try (var threads = Executors.newFixedThreadPool(20)) {
+            for (var result : threads.invokeAll(calls)) {
+                orderIds.add(result.get());
+            }
+        }
+
+        assertThat(orderIds).hasSize(1);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM orders WHERE idempotency_key = ?", Integer.class, key))
+                .isEqualTo(1);
+    }
+
+    @Test
+    void sameKeyForADifferentRequestIsRefused() {
+        String key = UUID.randomUUID().toString();
+        createOrder(key, request(new CreateOrderRequest.Item("keyboard", 2)));
+
+        post(key, request(new CreateOrderRequest.Item("keyboard", 3))).expectStatus().isEqualTo(422);
+    }
+
+    @Test
+    void idempotencyKeyIsRequired() {
+        http.post().uri("/orders").contentType(MediaType.APPLICATION_JSON)
+                .body(request(new CreateOrderRequest.Item("keyboard", 2)))
+                .exchange().expectStatus().isBadRequest();
+        post(" ", request(new CreateOrderRequest.Item("keyboard", 2))).expectStatus().isBadRequest();
+    }
+
+    @Test
     void invalidRequestsAreRejected() {
         assertBadRequest("{\"customerId\":\"c1\",\"items\":[]}");
         assertBadRequest("{\"customerId\":\"\",\"items\":[{\"productId\":\"keyboard\",\"quantity\":1}]}");
@@ -200,12 +324,25 @@ class OrderSagaIT {
     }
 
     private OrderResponse createOrder(CreateOrderRequest.Item... items) {
-        return http.post().uri("/orders")
-                .contentType(MediaType.APPLICATION_JSON)
-                .body(new CreateOrderRequest("customer-1", List.of(items)))
-                .exchange()
+        return createOrder(UUID.randomUUID().toString(), request(items));
+    }
+
+    private OrderResponse createOrder(String idempotencyKey, CreateOrderRequest request) {
+        return post(idempotencyKey, request)
                 .expectStatus().isAccepted()
                 .expectBody(OrderResponse.class).returnResult().getResponseBody();
+    }
+
+    private RestTestClient.ResponseSpec post(String idempotencyKey, Object body) {
+        return http.post().uri("/orders")
+                .header("Idempotency-Key", idempotencyKey)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(body)
+                .exchange();
+    }
+
+    private CreateOrderRequest request(CreateOrderRequest.Item... items) {
+        return new CreateOrderRequest("customer-1", List.of(items));
     }
 
     private OrderResponse getOrder(UUID orderId) {
@@ -220,8 +357,7 @@ class OrderSagaIT {
     }
 
     private void assertBadRequest(String body) {
-        http.post().uri("/orders").contentType(MediaType.APPLICATION_JSON).body(body)
-                .exchange().expectStatus().isBadRequest();
+        post(UUID.randomUUID().toString(), body).expectStatus().isBadRequest();
     }
 
     private void reply(InventoryReply reply) {
@@ -248,6 +384,25 @@ class OrderSagaIT {
     }
 
     private String sagaState(UUID orderId) {
-        return jdbc.queryForObject("SELECT state FROM order_saga WHERE order_id = ?", String.class, orderId);
+        return sagaColumn(orderId, "state", String.class);
+    }
+
+    private <T> T sagaColumn(UUID orderId, String column, Class<T> type) {
+        return jdbc.queryForObject("SELECT " + column + " FROM order_saga WHERE order_id = ?", type, orderId);
+    }
+
+    /** Lets the real scheduler find the saga overdue, without waiting for the timeout. */
+    private void expireDeadline(UUID orderId) {
+        jdbc.update("UPDATE order_saga SET deadline_at = now() - interval '1 second' WHERE order_id = ?", orderId);
+    }
+
+    private int outboxCount(UUID orderId, String topic) {
+        return jdbc.queryForObject("SELECT count(*) FROM outbox WHERE message_key = ? AND topic = ?",
+                Integer.class, orderId.toString(), topic);
+    }
+
+    private int unpublishedCount(UUID orderId) {
+        return jdbc.queryForObject("SELECT count(*) FROM outbox WHERE message_key = ? AND published_at IS NULL",
+                Integer.class, orderId.toString());
     }
 }

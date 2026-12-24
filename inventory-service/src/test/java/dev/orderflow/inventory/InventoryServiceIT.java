@@ -1,7 +1,9 @@
 package dev.orderflow.inventory;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
+import dev.orderflow.common.deadletter.DeadLetter;
 import dev.orderflow.common.kafka.Topics;
 import dev.orderflow.common.messages.InventoryCommand.Item;
 import dev.orderflow.common.messages.InventoryCommand.ReleaseStock;
@@ -15,20 +17,23 @@ import dev.orderflow.inventory.product.ProductController.StockResponse;
 import dev.orderflow.testsupport.Infrastructure;
 import dev.orderflow.testsupport.KafkaTestClient;
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.client.RestTestClient;
 
 /** Real inventory-service, Postgres and Kafka. The test plays the part of order-service. */
-@SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT)
+@SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT, properties = "orderflow.retry.initial-interval=100ms")
 class InventoryServiceIT {
 
     @DynamicPropertySource
@@ -86,7 +91,7 @@ class InventoryServiceIT {
     }
 
     @Test
-    void sameCommandDeliveredTwiceTakesStockOnce() {
+    void askingAgainWithANewMessageRepeatsTheReplyButTakesStockOnce() {
         String keyboard = createProduct("49.99", 10);
 
         send(new Item(keyboard, 3));
@@ -95,6 +100,36 @@ class InventoryServiceIT {
         List<InventoryReply> replies = awaitReplies(2);
         assertThat(replies).allMatch(StockReserved.class::isInstance);
         assertThat(availableStock(keyboard)).isEqualTo(7);
+    }
+
+    @Test
+    void sameMessageDeliveredTwiceIsHandledOnce() {
+        String keyboard = createProduct("49.99", 10);
+        ReserveStock command = new ReserveStock(orderId, List.of(new Item(keyboard, 3)));
+        String messageId = UUID.randomUUID().toString();
+
+        kafka.send(Topics.INVENTORY_COMMANDS, orderId, messageId, command);
+        kafka.send(Topics.INVENTORY_COMMANDS, orderId, messageId, command);
+        assertThat(awaitReplies(1)).hasSize(1);
+        assertThat(availableStock(keyboard)).isEqualTo(7);
+
+        // The release comes after both deliveries, so a second StockReserved would show up before it.
+        sendRelease();
+        assertThat(awaitReplies(2)).hasExactlyElementsOfTypes(StockReserved.class, StockReleased.class);
+    }
+
+    @Test
+    void unreadableMessageBecomesADeadLetterAndDoesNotBlockTheNextOne() {
+        String keyboard = createProduct("49.99", 10);
+
+        kafka.sendText(Topics.INVENTORY_COMMANDS, orderId, "this is not JSON");
+        send(new Item(keyboard, 3)); // same key, so the same partition, right behind it
+
+        assertThat(awaitReplies(1).getFirst()).isInstanceOf(StockReserved.class);
+        DeadLetter letter = await().atMost(Duration.ofSeconds(20)).until(this::findDeadLetter, Objects::nonNull);
+        assertThat(letter.originalTopic()).isEqualTo(Topics.INVENTORY_COMMANDS);
+        assertThat(letter.body()).isEqualTo("this is not JSON");
+        assertThat(letter.error()).isNotBlank();
     }
 
     @Test
@@ -156,6 +191,15 @@ class InventoryServiceIT {
 
     private void send(Item... items) {
         kafka.send(Topics.INVENTORY_COMMANDS, orderId, new ReserveStock(orderId, List.of(items)));
+    }
+
+    private DeadLetter findDeadLetter() {
+        return http.get().uri("/dead-letters").exchange()
+                .expectStatus().isOk()
+                .expectBody(new ParameterizedTypeReference<List<DeadLetter>>() {
+                }).returnResult().getResponseBody().stream()
+                .filter(letter -> orderId.toString().equals(letter.messageKey()))
+                .findFirst().orElse(null);
     }
 
     private void sendRelease() {

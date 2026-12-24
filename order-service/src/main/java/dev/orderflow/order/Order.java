@@ -33,6 +33,8 @@ public class Order {
     private BigDecimal totalAmount;
     private String cancellationReason;
     private Instant createdAt;
+    private String idempotencyKey;
+    private String requestHash;
 
     @OneToMany(mappedBy = "order", cascade = CascadeType.PERSIST)
     @OrderBy("id")
@@ -42,8 +44,10 @@ public class Order {
         // for JPA
     }
 
-    public Order(String customerId) {
+    public Order(String customerId, String idempotencyKey, String requestHash) {
         this.customerId = customerId;
+        this.idempotencyKey = idempotencyKey;
+        this.requestHash = requestHash;
         this.status = OrderStatus.PENDING;
         this.createdAt = Instant.now();
     }
@@ -105,6 +109,10 @@ public class Order {
 
     public Instant getCreatedAt() {
         return createdAt;
+    }
+
+    public String getRequestHash() {
+        return requestHash;
     }
 
     public List<OrderItem> getItems() {

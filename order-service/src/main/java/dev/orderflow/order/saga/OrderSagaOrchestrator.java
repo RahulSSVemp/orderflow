@@ -30,6 +30,7 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -38,17 +39,18 @@ import org.springframework.transaction.annotation.Transactional;
  *
  * <pre>
  * RESERVING_STOCK ──reserved──> CHARGING_PAYMENT ──charged──> COMPLETED
- *       │ rejected                 │ declined   │ timed out
- *       │                          │            v
- *       │                          │     CANCELLING_PAYMENT
- *       v                          v            │ cancelled
- *   CANCELLED <──released── RELEASING_STOCK <───┘
+ *    │        │ timed out          │ declined │ timed out
+ *    │        └──────────┐         │          v
+ *    │ rejected          │         │   CANCELLING_PAYMENT
+ *    v                   v         v          │ cancelled
+ * CANCELLED <──released── RELEASING_STOCK <───┘
  * </pre>
  *
  * <p>Nothing is kept in memory. Every step loads the saga from the database, so any instance
  * can handle the next reply, including after a restart.
  */
 @Service
+@EnableConfigurationProperties(SagaProperties.class)
 public class OrderSagaOrchestrator {
 
     private static final Logger log = LoggerFactory.getLogger(OrderSagaOrchestrator.class);
@@ -56,22 +58,27 @@ public class OrderSagaOrchestrator {
     private final OrderSagaRepository sagas;
     private final OrderRepository orders;
     private final MessagePublisher publisher;
+    private final SagaProperties properties;
 
-    public OrderSagaOrchestrator(OrderSagaRepository sagas, OrderRepository orders, MessagePublisher publisher) {
+    public OrderSagaOrchestrator(OrderSagaRepository sagas, OrderRepository orders,
+                                 MessagePublisher publisher, SagaProperties properties) {
         this.sagas = sagas;
         this.orders = orders;
         this.publisher = publisher;
+        this.properties = properties;
     }
 
     /** Joins the transaction that creates the order. */
     @Transactional
     public void start(Order order) {
-        sagas.save(new OrderSaga(order.getId(), RESERVING_STOCK));
+        OrderSaga saga = new OrderSaga(order.getId());
+        saga.waitIn(RESERVING_STOCK, properties.stepTimeout());
+        sagas.save(saga);
 
         List<Item> items = order.getItems().stream()
                 .map(item -> new Item(item.getProductId(), item.getQuantity()))
                 .toList();
-        publisher.publishAfterCommit(Topics.INVENTORY_COMMANDS, order.getId(),
+        publisher.publish(Topics.INVENTORY_COMMANDS, order.getId(),
                 new ReserveStock(order.getId(), items));
     }
 
@@ -92,56 +99,90 @@ public class OrderSagaOrchestrator {
         switch (reply) {
             case PaymentCharged charged when saga.getState() == CHARGING_PAYMENT -> confirmOrder(saga);
             case PaymentDeclined declined when saga.getState() == CHARGING_PAYMENT -> {
-                saga.compensate(RELEASING_STOCK, declined.reason());
+                saga.failBecause(declined.reason());
                 releaseStock(saga);
             }
-            case PaymentCancelled cancelled when saga.getState() == CANCELLING_PAYMENT -> {
-                saga.moveTo(RELEASING_STOCK);
-                releaseStock(saga);
-            }
+            case PaymentCancelled cancelled when saga.getState() == CANCELLING_PAYMENT -> releaseStock(saga);
             default -> ignore(saga, reply);
         }
     }
 
     /**
-     * No answer from payment-service. The customer may or may not have been charged, so the payment
-     * is cancelled before the stock is released. Phase (c) adds the scheduler that calls this.
+     * The expected reply did not arrive in time. We cannot know whether the step happened, so it is
+     * undone. The undo commands are safe either way: they also work if there is nothing to undo.
      */
     @Transactional
-    public void onPaymentTimeout(UUID orderId) {
+    public void onTimeout(UUID orderId) {
         OrderSaga saga = sagas.findAndLock(orderId).orElseThrow();
-        if (saga.getState() != CHARGING_PAYMENT) {
-            return; // the reply arrived just before the timeout did
+        if (!saga.isOverdue()) {
+            return; // a reply, or another instance, moved the saga on just before us
         }
-        saga.compensate(CANCELLING_PAYMENT, "Payment timed out");
-        publisher.publishAfterCommit(Topics.PAYMENT_COMMANDS, orderId, new CancelPayment(orderId));
-        log.info("Order {}: payment timed out, cancelling it", orderId);
+        log.warn("Order {}: no reply in time while {}", orderId, saga.getState());
+        switch (saga.getState()) {
+            case RESERVING_STOCK -> {
+                saga.failBecause("Stock reservation timed out");
+                releaseStock(saga);
+            }
+            case CHARGING_PAYMENT -> {
+                saga.failBecause("Payment timed out");
+                cancelPayment(saga);
+            }
+            case CANCELLING_PAYMENT, RELEASING_STOCK -> repeatCompensation(saga);
+            case COMPLETED, CANCELLED -> throw new IllegalStateException("A finished saga has no deadline");
+        }
     }
 
     private void chargePayment(OrderSaga saga, StockReserved reserved) {
         Order order = orders.findById(saga.getOrderId()).orElseThrow();
         order.applyPrices(reserved.items().stream()
                 .collect(Collectors.toMap(PricedItem::productId, PricedItem::unitPrice)));
-        saga.moveTo(CHARGING_PAYMENT);
-        publisher.publishAfterCommit(Topics.PAYMENT_COMMANDS, order.getId(),
+        saga.waitIn(CHARGING_PAYMENT, properties.stepTimeout());
+        publisher.publish(Topics.PAYMENT_COMMANDS, order.getId(),
                 new ChargePayment(order.getId(), order.getTotalAmount()));
     }
 
+    private void cancelPayment(OrderSaga saga) {
+        saga.waitIn(CANCELLING_PAYMENT, properties.stepTimeout());
+        sendCancelPayment(saga);
+    }
+
     private void releaseStock(OrderSaga saga) {
-        publisher.publishAfterCommit(Topics.INVENTORY_COMMANDS, saga.getOrderId(),
-                new ReleaseStock(saga.getOrderId()));
-        log.info("Order {}: releasing stock because: {}", saga.getOrderId(), saga.getFailureReason());
+        saga.waitIn(RELEASING_STOCK, properties.stepTimeout());
+        sendReleaseStock(saga);
+    }
+
+    /** Undoing must not be skipped: money or stock would be lost. So ask again, then call for help. */
+    private void repeatCompensation(OrderSaga saga) {
+        if (saga.getCompensationAttempts() >= properties.maxCompensationAttempts()) {
+            saga.giveUpWaiting();
+            log.error("Order {} needs attention: stuck in {}", saga.getOrderId(), saga.getState());
+            return;
+        }
+        saga.countCompensationAttempt(properties.stepTimeout());
+        if (saga.getState() == CANCELLING_PAYMENT) {
+            sendCancelPayment(saga);
+        } else {
+            sendReleaseStock(saga);
+        }
+    }
+
+    private void sendCancelPayment(OrderSaga saga) {
+        publisher.publish(Topics.PAYMENT_COMMANDS, saga.getOrderId(), new CancelPayment(saga.getOrderId()));
+    }
+
+    private void sendReleaseStock(OrderSaga saga) {
+        publisher.publish(Topics.INVENTORY_COMMANDS, saga.getOrderId(), new ReleaseStock(saga.getOrderId()));
     }
 
     private void confirmOrder(OrderSaga saga) {
         orders.findById(saga.getOrderId()).orElseThrow().confirm();
-        saga.moveTo(COMPLETED);
+        saga.finish(COMPLETED);
         log.info("Order {} is CONFIRMED", saga.getOrderId());
     }
 
     private void cancelOrder(OrderSaga saga, String reason) {
         orders.findById(saga.getOrderId()).orElseThrow().cancel(reason);
-        saga.moveTo(CANCELLED);
+        saga.finish(CANCELLED);
         log.info("Order {} is CANCELLED: {}", saga.getOrderId(), reason);
     }
 

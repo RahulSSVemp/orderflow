@@ -1,5 +1,6 @@
 package dev.orderflow.order.api;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.Max;
@@ -20,6 +21,7 @@ public record CreateOrderRequest(
             @Min(1) @Max(1000) int quantity) {
     }
 
+    @JsonIgnore
     @AssertTrue(message = "each product may appear only once")
     public boolean isProductsUnique() {
         if (items == null || items.stream().anyMatch(Objects::isNull)) {

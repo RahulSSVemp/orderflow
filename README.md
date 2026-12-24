@@ -3,9 +3,10 @@
 An order processing system in Java 21 and Spring Boot: an orchestrated saga over Kafka, where each
 service owns its own Postgres schema.
 
-**Status: phase (b) of four.** Orders reserve stock, charge a payment and are then confirmed. If the
-payment is declined, the stock is released and the order is cancelled. The outbox, retries,
-dead-letter handling, timeouts and caching come in later phases.
+**Status: phase (c) of four.** Orders reserve stock, charge a payment and are then confirmed. If the
+payment is declined or gets no answer, the steps are undone and the order is cancelled. Messages go
+through a transactional outbox, failed ones are retried and then kept as dead letters, and repeated
+requests and messages are handled once. Caching and the load tests come in phase (d).
 
 ## Run it
 
@@ -41,8 +42,11 @@ curl -i localhost:8082/products -H 'Content-Type: application/json' -d '{"id":"k
 Order two. This returns `202` and status `PENDING`, because stock is reserved in the background:
 
 ```bash
-curl -i localhost:8081/orders -H 'Content-Type: application/json' -d '{"customerId":"customer-1","items":[{"productId":"keyboard","quantity":2}]}'
+curl -i localhost:8081/orders -H 'Idempotency-Key: order-1' -H 'Content-Type: application/json' -d '{"customerId":"customer-1","items":[{"productId":"keyboard","quantity":2}]}'
 ```
+
+Run the same command again and you get the same order back. With the same key but a different body you
+get `422`. For a new order, use a new key.
 
 View the order, using the `Location` header from the previous response. It is now `CONFIRMED`:
 
@@ -84,15 +88,33 @@ mvn -T 2 clean verify
 Tests start their own Postgres and Kafka with Testcontainers, so Compose does not need to be running.
 The end-to-end tests run the packaged jars as separate processes.
 
-## Known gaps in this phase
+## When things go wrong
 
-Phase (c) closes all three:
+Every service lists the messages it could not handle, and can replay one after the cause is fixed:
 
-- **Lost messages:** messages are sent to Kafka right after the database commit. A crash between the
-  two loses the message and the order stays `PENDING`.
-- **Provider down:** a failing message is tried 10 times without a pause and then skipped, so the
-  order stays `PENDING` with its stock still reserved.
-- **No timeouts:** the saga can cancel a payment that never got an answer (`CancelPayment`), but
-  nothing triggers that yet. The tests call it directly.
+```bash
+curl localhost:8083/dead-letters
+```
+
+```bash
+curl -i -X POST localhost:8083/dead-letters/1/replay
+```
+
+To see it, set the mock provider to `ERROR` and create an order. The charge is retried after 1, 2 and
+4 seconds and then becomes a dead letter. Set the mode back to `APPROVE` and replay it. If you do that
+within 30 seconds the order is confirmed. After that the saga has timed out and cancels the order, and
+a replay charges nothing.
+
+If undoing a step keeps failing, the saga stops asking and is flagged for a person:
+
+```bash
+docker compose exec postgres psql -U postgres -d orderflow -c "SELECT order_id, state, failure_reason FROM orders.order_saga WHERE needs_attention"
+```
+
+## Known limitations so far
+
+- The order, dead-letter and mock-provider endpoints have no authentication.
+- Sent outbox rows and processed message IDs are never deleted. A real system would clean them up.
+- The outbox is polled every 200 ms, which adds a short delay to every step.
 
 To stop: `docker compose down`. Add `-v` to delete the data too.

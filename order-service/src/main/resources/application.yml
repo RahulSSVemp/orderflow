@@ -1,6 +1,8 @@
 spring:
   application:
     name: order-service
+  config:
+    import: classpath:common.yml
   datasource:
     url: ${DB_URL:jdbc:postgresql://localhost:5433/orderflow}
     username: ${DB_USER:orders_app}
@@ -8,28 +10,15 @@ spring:
   flyway:
     default-schema: orders
     create-schemas: false        # created with their owners in infra/postgres/init.sql
-  jpa:
-    open-in-view: false          # no lazy loading outside a transaction
-    hibernate:
-      ddl-auto: validate         # Flyway owns the schema; Hibernate only checks it matches
-  mvc:
-    problemdetails:
-      enabled: true
-  kafka:
-    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
-    producer:
-      acks: all
-    consumer:
-      group-id: order-service
-      auto-offset-reset: earliest
-      properties:
-        # A crashed consumer keeps its partitions until this expires. The default is 45s, which
-        # would hold up its orders for that long. Lower values risk false alarms during long pauses.
-        session.timeout.ms: 10000
-        heartbeat.interval.ms: 3000
-    listener:
-      concurrency: 3             # one thread per partition
-      ack-mode: record           # commit the offset after each processed message
 
 server:
   port: ${SERVER_PORT:8081}
+
+orderflow:
+  dead-letter-topics: inventory.replies.dlt,payment.replies.dlt
+
+saga:
+  # Must be longer than all retries of one message (1s + 2s + 4s), or slow steps are cancelled too early.
+  step-timeout: ${SAGA_STEP_TIMEOUT:30s}
+  check-interval: 1s
+  max-compensation-attempts: 5

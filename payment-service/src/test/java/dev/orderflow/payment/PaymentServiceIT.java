@@ -3,6 +3,7 @@ package dev.orderflow.payment;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
+import dev.orderflow.common.deadletter.DeadLetter;
 import dev.orderflow.common.kafka.Topics;
 import dev.orderflow.common.messages.PaymentCommand;
 import dev.orderflow.common.messages.PaymentCommand.CancelPayment;
@@ -19,6 +20,7 @@ import dev.orderflow.testsupport.KafkaTestClient;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -26,13 +28,14 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.client.RestTestClient;
 
 /** Real payment-service, Postgres and Kafka. The test plays the part of order-service. */
-@SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT)
+@SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT, properties = "orderflow.retry.initial-interval=100ms")
 class PaymentServiceIT {
 
     @DynamicPropertySource
@@ -50,11 +53,13 @@ class PaymentServiceIT {
     @Autowired
     PaymentRepository payments;
 
+    RestTestClient http;
     KafkaTestClient kafka;
     UUID orderId = UUID.randomUUID();
 
     @BeforeEach
     void setUp() {
+        http = RestTestClient.bindToServer().baseUrl("http://localhost:" + port).build();
         kafka = new KafkaTestClient(Infrastructure.KAFKA.getBootstrapServers());
         provider.setSettings(new MockProviderSettings(Mode.APPROVE, 0));
     }
@@ -100,6 +105,34 @@ class PaymentServiceIT {
     }
 
     @Test
+    void sameMessageDeliveredTwiceIsHandledOnce() {
+        String messageId = UUID.randomUUID().toString();
+
+        kafka.send(Topics.PAYMENT_COMMANDS, orderId, messageId, charge());
+        kafka.send(Topics.PAYMENT_COMMANDS, orderId, messageId, charge());
+        send(new CancelPayment(orderId)); // comes last, so a second PaymentCharged would show up before it
+
+        assertThat(awaitReplies(2)).containsExactly(new PaymentCharged(orderId), new PaymentCancelled(orderId));
+    }
+
+    @Test
+    void messageThatKeepsFailingBecomesADeadLetterAndCanBeReplayedOnce() {
+        provider.setSettings(new MockProviderSettings(Mode.ERROR, 0));
+        send(charge());
+
+        DeadLetter letter = await().atMost(Duration.ofSeconds(20)).until(this::findDeadLetter, Objects::nonNull);
+        assertThat(letter.error()).contains("Provider is unavailable");
+        assertThat(provider.findStatus(orderId.toString())).isEmpty();
+
+        provider.setSettings(new MockProviderSettings(Mode.APPROVE, 0));
+        http.post().uri("/dead-letters/{id}/replay", letter.id()).exchange().expectStatus().isAccepted();
+
+        assertThat(awaitReplies(1)).containsExactly(new PaymentCharged(orderId));
+        assertThat(providerStatus()).isEqualTo("CHARGED");
+        http.post().uri("/dead-letters/{id}/replay", letter.id()).exchange().expectStatus().isEqualTo(409);
+    }
+
+    @Test
     void cancelRefundsAChargeThatHappened() {
         send(charge());
 
@@ -133,8 +166,6 @@ class PaymentServiceIT {
 
     @Test
     void mockProviderCanBeChangedOverHttp() {
-        RestTestClient http = RestTestClient.bindToServer().baseUrl("http://localhost:" + port).build();
-
         http.put().uri("/mock-provider").contentType(MediaType.APPLICATION_JSON)
                 .body("{\"mode\":\"DECLINE\",\"delayMs\":10}").exchange().expectStatus().isOk();
         assertThat(provider.getSettings()).isEqualTo(new MockProviderSettings(Mode.DECLINE, 10));
@@ -153,6 +184,15 @@ class PaymentServiceIT {
 
     private List<PaymentReply> awaitReplies(int count) {
         return kafka.awaitMessages(Topics.PAYMENT_REPLIES, orderId, PaymentReply.class, count);
+    }
+
+    private DeadLetter findDeadLetter() {
+        return http.get().uri("/dead-letters").exchange()
+                .expectStatus().isOk()
+                .expectBody(new ParameterizedTypeReference<List<DeadLetter>>() {
+                }).returnResult().getResponseBody().stream()
+                .filter(letter -> orderId.toString().equals(letter.messageKey()))
+                .findFirst().orElse(null);
     }
 
     private String providerStatus() {

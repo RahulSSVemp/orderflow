@@ -4,6 +4,7 @@ import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
 import jakarta.persistence.Id;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.UUID;
 
@@ -17,26 +18,61 @@ public class OrderSaga {
     private SagaState state;
 
     private String failureReason;
+
+    /** When to stop waiting for the current reply. Null if nothing is being waited for. */
+    private Instant deadlineAt;
+
+    private int compensationAttempts;
+
+    /** Undoing kept failing. The saga still continues if the missing reply arrives later. */
+    private boolean needsAttention;
+
     private Instant updatedAt;
 
     protected OrderSaga() {
         // for JPA
     }
 
-    OrderSaga(UUID orderId, SagaState state) {
+    OrderSaga(UUID orderId) {
         this.orderId = orderId;
-        moveTo(state);
     }
 
-    void moveTo(SagaState newState) {
+    /** Moves to a state that waits for a reply. */
+    void waitIn(SagaState newState, Duration timeout) {
+        changeState(newState);
+        this.deadlineAt = Instant.now().plus(timeout);
+    }
+
+    /** Moves to a final state. */
+    void finish(SagaState finalState) {
+        changeState(finalState);
+        this.deadlineAt = null;
+    }
+
+    private void changeState(SagaState newState) {
         this.state = newState;
+        this.compensationAttempts = 0;
+        this.needsAttention = false;
         this.updatedAt = Instant.now();
     }
 
-    /** Starts undoing the saga, and remembers why. */
-    void compensate(SagaState firstStep, String reason) {
+    void failBecause(String reason) {
         this.failureReason = reason;
-        moveTo(firstStep);
+    }
+
+    boolean isOverdue() {
+        return deadlineAt != null && deadlineAt.isBefore(Instant.now());
+    }
+
+    /** Waits twice as long after every attempt. */
+    void countCompensationAttempt(Duration stepTimeout) {
+        this.compensationAttempts++;
+        this.deadlineAt = Instant.now().plus(stepTimeout.multipliedBy(1L << compensationAttempts));
+    }
+
+    void giveUpWaiting() {
+        this.needsAttention = true;
+        this.deadlineAt = null;
     }
 
     UUID getOrderId() {
@@ -49,5 +85,9 @@ public class OrderSaga {
 
     String getFailureReason() {
         return failureReason;
+    }
+
+    int getCompensationAttempts() {
+        return compensationAttempts;
     }
 }

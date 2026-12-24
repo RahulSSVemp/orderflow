@@ -45,11 +45,11 @@ public class ReservationService {
     /** All or nothing: either every item is reserved, or no stock changes at all. */
     @Transactional
     public void reserve(ReserveStock command) {
-        // Kafka can deliver a command twice. If this order was already handled, only repeat the reply.
+        // The saga may ask again with a new message. If this order was already handled, only repeat the reply.
         Reservation reservation = reservations.findById(command.orderId())
                 .orElseGet(() -> reservations.save(decide(command)));
 
-        publisher.publishAfterCommit(Topics.INVENTORY_REPLIES, command.orderId(), toReply(reservation));
+        publisher.publish(Topics.INVENTORY_REPLIES, command.orderId(), toReply(reservation));
         log.info("Order {}: {}", command.orderId(), reservation.getStatus());
     }
 
@@ -64,7 +64,7 @@ public class ReservationService {
         }
         reservation.markReleased();
 
-        publisher.publishAfterCommit(Topics.INVENTORY_REPLIES, command.orderId(), toReply(reservation));
+        publisher.publish(Topics.INVENTORY_REPLIES, command.orderId(), toReply(reservation));
         log.info("Order {}: {}", command.orderId(), reservation.getStatus());
     }
 

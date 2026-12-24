@@ -1,6 +1,8 @@
 spring:
   application:
     name: payment-service
+  config:
+    import: classpath:common.yml
   datasource:
     url: ${DB_URL:jdbc:postgresql://localhost:5433/orderflow}
     username: ${DB_USER:payment_app}
@@ -8,34 +10,17 @@ spring:
   flyway:
     default-schema: payment
     create-schemas: false        # created with their owners in infra/postgres/init.sql
-  jpa:
-    open-in-view: false          # no lazy loading outside a transaction
-    hibernate:
-      ddl-auto: validate         # Flyway owns the schema; Hibernate only checks it matches
-  mvc:
-    problemdetails:
-      enabled: true
   kafka:
-    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
-    producer:
-      acks: all
     consumer:
-      group-id: payment-service
-      auto-offset-reset: earliest
       # A slow provider holds up the consumer thread. Kafka drops a consumer that does not poll
       # for 5 minutes, so fetch few enough messages: 4 x 60s (the longest mock delay) stays below that.
       max-poll-records: 4
-      properties:
-        # A crashed consumer keeps its partitions until this expires. The default is 45s, which
-        # would hold up its orders for that long. Lower values risk false alarms during long pauses.
-        session.timeout.ms: 10000
-        heartbeat.interval.ms: 3000
-    listener:
-      concurrency: 3             # one thread per partition
-      ack-mode: record           # commit the offset after each processed message
 
 server:
   port: ${SERVER_PORT:8083}
+
+orderflow:
+  dead-letter-topics: payment.commands.dlt
 
 # Starting behaviour of the mock provider. Change it while running with PUT /mock-provider
 payment:

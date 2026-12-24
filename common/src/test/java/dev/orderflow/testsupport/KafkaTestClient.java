@@ -1,5 +1,7 @@
 package dev.orderflow.testsupport;
 
+import dev.orderflow.common.kafka.MessageHeaders;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -26,10 +28,25 @@ public class KafkaTestClient {
         this.config = Map.of("bootstrap.servers", bootstrapServers, "auto.offset.reset", "earliest");
     }
 
+    /** Sends a new message with its own message ID. */
     public void send(String topic, UUID orderId, Object message) {
+        send(topic, orderId, UUID.randomUUID().toString(), json.writeValueAsString(message));
+    }
+
+    /** Use the same message ID twice to act like Kafka delivering one message twice. */
+    public void send(String topic, UUID orderId, String messageId, Object message) {
+        send(topic, orderId, messageId, json.writeValueAsString(message));
+    }
+
+    public void sendText(String topic, UUID orderId, String body) {
+        send(topic, orderId, UUID.randomUUID().toString(), body);
+    }
+
+    private void send(String topic, UUID orderId, String messageId, String body) {
         try (var producer = new KafkaProducer<>(config, new StringSerializer(), new StringSerializer())) {
-            producer.send(new ProducerRecord<>(topic, orderId.toString(), json.writeValueAsString(message)))
-                    .get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+            var record = new ProducerRecord<>(topic, orderId.toString(), body);
+            record.headers().add(MessageHeaders.MESSAGE_ID, messageId.getBytes(StandardCharsets.UTF_8));
+            producer.send(record).get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
         } catch (Exception e) {
             throw new IllegalStateException("Test could not send to " + topic, e);
         }
