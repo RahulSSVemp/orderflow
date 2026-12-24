@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Orderflow</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+    <div>
+        <h1>Orderflow</h1>
+        <p>Place an order, break the payment, and watch the system undo it.</p>
+    </div>
+    <ul id="health" aria-label="Service status"></ul>
+</header>
+
+<main>
+    <div class="controls">
+        <section>
+            <h2>Payment provider</h2>
+            <div id="modes" class="modes" role="group" aria-label="Payment provider behaviour"></div>
+            <p id="mode-help" class="hint"></p>
+            <label class="inline">Answer time
+                <select id="delay">
+                    <option value="0">instant</option>
+                    <option value="2000">2 seconds</option>
+                    <option value="5000">5 seconds</option>
+                </select>
+            </label>
+        </section>
+
+        <section>
+            <h2>Products</h2>
+            <div id="products"></div>
+            <details>
+                <summary>Add a product</summary>
+                <form id="new-product">
+                    <label>Name <input name="name" required maxlength="50"></label>
+                    <label>Price <input name="price" type="number" min="0" max="99999" step="0.01" value="25.00" required></label>
+                    <label>Stock <input name="stock" type="number" min="0" max="100000" value="10" required></label>
+                    <button>Add product</button>
+                </form>
+            </details>
+        </section>
+
+        <section>
+            <h2>Prove it</h2>
+            <div class="proof">
+                <button id="rush">Send 100 orders for 40 items</button>
+                <p class="hint">Exactly 40 may be confirmed. Sets the provider to Approve first.</p>
+                <div id="rush-result" hidden>
+                    <div class="bar" aria-hidden="true"><i class="ok"></i><i class="bad"></i></div>
+                    <p id="rush-text" role="status"></p>
+                </div>
+            </div>
+            <div class="proof">
+                <button id="twice">Send the same order twice</button>
+                <p class="hint">Both requests use one Idempotency-Key, like a customer who double-clicks.</p>
+                <p id="twice-text" role="status"></p>
+            </div>
+        </section>
+    </div>
+
+    <div class="results">
+        <section id="order" class="order" aria-live="polite">
+            <div class="order-head">
+                <h2 id="order-title">No order selected</h2>
+                <span id="order-status" class="status" hidden></span>
+            </div>
+            <p id="order-message" class="message">Order a product to see each step here.</p>
+
+            <ol class="map" id="map" aria-label="Steps of the order">
+                <li data-state="RESERVING_STOCK"><b>Reserve stock</b><span>inventory-service</span></li>
+                <li data-state="CHARGING_PAYMENT"><b>Charge payment</b><span>payment-service</span></li>
+                <li data-state="COMPLETED"><b>Confirmed</b><span>order-service</span></li>
+                <li data-state="CANCELLED"><b>Cancelled</b><span>order-service</span></li>
+                <li data-state="RELEASING_STOCK"><b>Release stock</b><span>inventory-service</span></li>
+                <li data-state="CANCELLING_PAYMENT"><b>Cancel payment</b><span>payment-service</span></li>
+            </ol>
+
+            <div id="order-details" hidden>
+                <table>
+                    <thead><tr><th>Step</th><th class="num">Reached after</th></tr></thead>
+                    <tbody id="steps"></tbody>
+                </table>
+                <p class="hint">Find this order in the logs of every service:</p>
+                <code id="log-command"></code>
+            </div>
+        </section>
+
+        <section id="dead-letters" hidden>
+            <h2>Failed messages</h2>
+            <p class="hint">These failed every retry. Fix the cause, then replay them.</p>
+            <div class="scroll"><table>
+                <thead><tr><th>Message</th><th>Reason</th><th></th></tr></thead>
+                <tbody id="dead-letter-rows"></tbody>
+            </table></div>
+        </section>
+
+        <section>
+            <h2>Recent orders</h2>
+            <div class="scroll"><table>
+                <thead><tr><th>Order</th><th>Status</th><th class="num">Total</th><th>Reason</th></tr></thead>
+                <tbody id="orders"></tbody>
+            </table></div>
+        </section>
+    </div>
+</main>
+<div id="toast" role="alert" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

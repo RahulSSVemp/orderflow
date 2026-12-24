@@ -6,11 +6,13 @@ and is then confirmed. If a step fails or gets no answer, the earlier steps are 
 Java 21, Spring Boot 4, PostgreSQL, Kafka, Redis, Flyway, Testcontainers, Docker Compose.
 Everything runs locally.
 
+![An order whose payment timed out: the payment was cancelled, the stock released, and the order cancelled](docs/demo.jpg)
+
 ## Architecture
 
 ```mermaid
 flowchart LR
-    client([Client])
+    client([Web page])
     subgraph order[order-service :8081]
         saga[Saga orchestrator]
     end
@@ -21,6 +23,8 @@ flowchart LR
         charge[Payment] --> provider[Mock provider]
     end
     client -->|REST| order
+    client -->|REST| inventory
+    client -->|REST| payment
     order -->|inventory.commands| inventory
     inventory -->|inventory.replies| order
     order -->|payment.commands| payment
@@ -48,12 +52,38 @@ mvn package -DskipTests
 docker compose --profile apps up -d --build --wait
 ```
 
+Then open **http://localhost:8080**.
+
 To run the services from your IDE instead, start only Postgres (port 5433), Kafka and Redis with
 `docker compose up -d --wait`.
 
 Stop everything with `docker compose --profile apps down`. Add `-v` to delete the data too.
 
-## Try it
+## Demo in the browser
+
+Click **Add sample products** first. Then try these, in this order:
+
+1. **Order something.** The map lights up as each service answers.
+2. **Decline, then order.** The bottom row shows the stock being released and the order cancelled.
+3. **Go offline, then order twice.** After the retries, both charges appear under *Failed messages*. Choose
+   **Approve** and replay one within 30 seconds: it is confirmed. The other times out and is undone.
+4. **Send 100 orders for 40 items.** Exactly 40 are confirmed.
+5. **Send the same order twice.** Both requests return the same order.
+6. **Stop a whole service**, order, and start it again within 30 seconds. The order still completes:
+
+```bash
+docker compose --profile apps stop payment-service
+```
+
+```bash
+docker compose --profile apps start payment-service
+```
+
+The page is plain HTML, CSS and JavaScript in [web/public](web/public), without a framework or build step.
+It asks the REST APIs for news a few times per second. nginx serves it and passes `/api/<service>/` on,
+so the services need no CORS settings.
+
+## Try it with curl
 
 Create a product with 5 in stock:
 
@@ -242,4 +272,6 @@ run at once. The second test calls the service directly and also checks that con
   saga tolerates this, because undo commands block a late original.
 - The price is fixed when stock is reserved, not when the customer orders.
 - Creating a product twice at the same moment gives one caller a `500` instead of a `409`.
+- The web page has no automated tests. It polls instead of receiving updates, which is fine for a demo but
+  not for many users.
 - There are no metrics or dashboards, and no performance measurements have been made.

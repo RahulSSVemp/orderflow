@@ -1,6 +1,8 @@
 package dev.orderflow.inventory.product;
 
 import java.math.BigDecimal;
+import java.util.List;
+import org.springframework.data.domain.Limit;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -34,6 +36,11 @@ public class ProductService {
             cache.put(product);
             return product;
         });
+    }
+
+    /** Read from Postgres, not from the cache, because it includes the stock. */
+    public List<ProductWithStock> findAll() {
+        return products.findAllWithStock(Limit.of(100));
     }
 
     /**
