@@ -1,0 +1,35 @@
+spring:
+  application:
+    name: inventory-service
+  config:
+    import: classpath:common.yml
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5433/orderflow}
+    username: ${DB_USER:inventory_app}
+    password: ${DB_PASSWORD:inventory_app}
+  flyway:
+    default-schema: inventory
+    create-schemas: false        # created with their owners in infra/postgres/init.sql
+  jpa:
+    properties:
+      # Update stock rows in ID order, so two orders with the same products cannot deadlock.
+      hibernate.order_updates: true
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      timeout: 500ms             # a slow cache must not make reads slower than Postgres would
+      connect-timeout: 500ms
+
+management:
+  health:
+    redis:
+      enabled: false             # the service still works without its cache, so it is not unhealthy
+
+server:
+  port: ${SERVER_PORT:8082}
+
+orderflow:
+  dead-letter-topics: inventory.commands.dlt
+  product-cache:
+    time-to-live: 10m            # limits how long a stale entry can live if an eviction is missed

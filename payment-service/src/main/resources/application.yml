@@ -1,0 +1,29 @@
+spring:
+  application:
+    name: payment-service
+  config:
+    import: classpath:common.yml
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5433/orderflow}
+    username: ${DB_USER:payment_app}
+    password: ${DB_PASSWORD:payment_app}
+  flyway:
+    default-schema: payment
+    create-schemas: false        # created with their owners in infra/postgres/init.sql
+  kafka:
+    consumer:
+      # A slow provider holds up the consumer thread. Kafka drops a consumer that does not poll
+      # for 5 minutes, so fetch few enough messages: 4 x 60s (the longest mock delay) stays below that.
+      max-poll-records: 4
+
+server:
+  port: ${SERVER_PORT:8083}
+
+orderflow:
+  dead-letter-topics: payment.commands.dlt
+
+# Starting behaviour of the mock provider. Change it while running with PUT /mock-provider
+payment:
+  mock:
+    mode: APPROVE                # APPROVE, DECLINE, ERROR or LOST_RESPONSE
+    delay-ms: 0
