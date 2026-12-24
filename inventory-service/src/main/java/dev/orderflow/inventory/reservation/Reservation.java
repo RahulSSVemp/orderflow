@@ -12,7 +12,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
-/** The outcome of one ReserveStock command. Rejections are stored too, so a repeat gets the same answer. */
+/** What happened to one order's stock. Rejections are stored too, so a repeat gets the same answer. */
 @Entity
 public class Reservation {
 
@@ -47,6 +47,18 @@ public class Reservation {
 
     static Reservation rejected(UUID orderId, String reason) {
         return new Reservation(orderId, ReservationStatus.REJECTED, reason, List.of());
+    }
+
+    /**
+     * Written when the release arrives before the reservation. It leaves a marker, so a
+     * ReserveStock that turns up later finds the order already handled and takes no stock.
+     */
+    static Reservation releasedBeforeReserving(UUID orderId) {
+        return new Reservation(orderId, ReservationStatus.RELEASED, null, List.of());
+    }
+
+    void markReleased() {
+        this.status = ReservationStatus.RELEASED;
     }
 
     public UUID getOrderId() {

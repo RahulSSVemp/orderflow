@@ -39,6 +39,10 @@ public class Stock {
         available -= quantity;
     }
 
+    public void giveBack(int quantity) {
+        available += quantity;
+    }
+
     public String getProductId() {
         return productId;
     }

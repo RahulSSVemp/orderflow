@@ -15,12 +15,13 @@ import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.MediaType;
 import org.springframework.web.client.RestClient;
 
-/** Both services as real processes, talking through real Kafka and Postgres. */
+/** All three services as real processes, talking through real Kafka and Postgres. */
 class OrderFlowE2EIT {
 
     // Shared by all tests because starting a service takes seconds. Each test uses its own product.
     private static final ServiceProcess orderService = new ServiceProcess("order-service");
     private static final ServiceProcess inventoryService = new ServiceProcess("inventory-service");
+    private static final ServiceProcess paymentService = new ServiceProcess("payment-service");
 
     private final RestClient http = RestClient.create();
 
@@ -29,13 +30,16 @@ class OrderFlowE2EIT {
     void ensureServicesAreRunning() {
         CompletableFuture.allOf(
                 CompletableFuture.runAsync(orderService::startIfStopped),
-                CompletableFuture.runAsync(inventoryService::startIfStopped)).join();
+                CompletableFuture.runAsync(inventoryService::startIfStopped),
+                CompletableFuture.runAsync(paymentService::startIfStopped)).join();
+        setPaymentMode("APPROVE");
     }
 
     @AfterAll
     static void stopServices() {
         orderService.kill();
         inventoryService.kill();
+        paymentService.kill();
     }
 
     @Test
@@ -61,6 +65,20 @@ class OrderFlowE2EIT {
     }
 
     @Test
+    void declinedPaymentCancelsTheOrderAndReturnsTheStock() {
+        setPaymentMode("DECLINE");
+        String product = createProduct(5);
+
+        String orderId = createOrder(product, 2);
+
+        Map<String, Object> order = awaitStatus(orderId, "CANCELLED");
+        assertThat(order.get("cancellationReason")).isEqualTo("Payment declined");
+        // A total proves the stock was reserved first: only the StockReserved reply carries prices.
+        assertThat(order.get("totalAmount")).isEqualTo(50.0);
+        assertThat(availableStock(product)).isEqualTo(5);
+    }
+
+    @Test
     void sagaContinuesAfterOrderServiceIsKilled() {
         String product = createProduct(5);
 
@@ -78,6 +96,11 @@ class OrderFlowE2EIT {
         orderService.startIfStopped();
         awaitStatus(orderId, "CONFIRMED");
         assertThat(availableStock(product)).isEqualTo(3);
+    }
+
+    private void setPaymentMode(String mode) {
+        http.put().uri(paymentService.url() + "/mock-provider").contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("mode", mode, "delayMs", 0)).retrieve().toBodilessEntity();
     }
 
     private String createProduct(int stock) {

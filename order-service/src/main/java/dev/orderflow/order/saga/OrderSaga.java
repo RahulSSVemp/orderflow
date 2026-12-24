@@ -16,6 +16,7 @@ public class OrderSaga {
     @Enumerated(EnumType.STRING)
     private SagaState state;
 
+    private String failureReason;
     private Instant updatedAt;
 
     protected OrderSaga() {
@@ -32,7 +33,21 @@ public class OrderSaga {
         this.updatedAt = Instant.now();
     }
 
+    /** Starts undoing the saga, and remembers why. */
+    void compensate(SagaState firstStep, String reason) {
+        this.failureReason = reason;
+        moveTo(firstStep);
+    }
+
+    UUID getOrderId() {
+        return orderId;
+    }
+
     SagaState getState() {
         return state;
+    }
+
+    String getFailureReason() {
+        return failureReason;
     }
 }

@@ -4,9 +4,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import dev.orderflow.common.kafka.Topics;
 import dev.orderflow.common.messages.InventoryCommand.Item;
+import dev.orderflow.common.messages.InventoryCommand.ReleaseStock;
 import dev.orderflow.common.messages.InventoryCommand.ReserveStock;
 import dev.orderflow.common.messages.InventoryReply;
 import dev.orderflow.common.messages.InventoryReply.StockRejected;
+import dev.orderflow.common.messages.InventoryReply.StockReleased;
 import dev.orderflow.common.messages.InventoryReply.StockReserved;
 import dev.orderflow.inventory.product.ProductController.CreateProductRequest;
 import dev.orderflow.inventory.product.ProductController.StockResponse;
@@ -27,7 +29,7 @@ import org.springframework.test.web.servlet.client.RestTestClient;
 
 /** Real inventory-service, Postgres and Kafka. The test plays the part of order-service. */
 @SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT)
-class ReserveStockIT {
+class InventoryServiceIT {
 
     @DynamicPropertySource
     static void infrastructure(DynamicPropertyRegistry registry) {
@@ -96,6 +98,41 @@ class ReserveStockIT {
     }
 
     @Test
+    void releaseGivesStockBackOnceEvenWhenDeliveredTwice() {
+        String keyboard = createProduct("49.99", 10);
+        send(new Item(keyboard, 3));
+
+        sendRelease();
+        sendRelease();
+
+        List<InventoryReply> replies = awaitReplies(3);
+        assertThat(replies.subList(1, 3)).allMatch(StockReleased.class::isInstance);
+        assertThat(availableStock(keyboard)).isEqualTo(10);
+    }
+
+    @Test
+    void releaseOfARejectedOrderDoesNotAddStock() {
+        String scarce = createProduct("10.00", 1);
+        send(new Item(scarce, 2));
+
+        sendRelease();
+
+        assertThat(awaitReplies(2).getLast()).isInstanceOf(StockReleased.class);
+        assertThat(availableStock(scarce)).isEqualTo(1);
+    }
+
+    @Test
+    void reserveThatArrivesAfterItsReleaseTakesNoStock() {
+        String keyboard = createProduct("49.99", 10);
+
+        sendRelease();
+        send(new Item(keyboard, 3));
+
+        assertThat(awaitReplies(2)).allMatch(StockReleased.class::isInstance);
+        assertThat(availableStock(keyboard)).isEqualTo(10);
+    }
+
+    @Test
     void duplicateProductReturns409() {
         String id = createProduct("1.00", 1);
         http.post().uri("/products").contentType(MediaType.APPLICATION_JSON)
@@ -119,6 +156,10 @@ class ReserveStockIT {
 
     private void send(Item... items) {
         kafka.send(Topics.INVENTORY_COMMANDS, orderId, new ReserveStock(orderId, List.of(items)));
+    }
+
+    private void sendRelease() {
+        kafka.send(Topics.INVENTORY_COMMANDS, orderId, new ReleaseStock(orderId));
     }
 
     private List<InventoryReply> awaitReplies(int count) {

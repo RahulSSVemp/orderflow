@@ -3,10 +3,12 @@ package dev.orderflow.inventory.reservation;
 import dev.orderflow.common.kafka.MessagePublisher;
 import dev.orderflow.common.kafka.Topics;
 import dev.orderflow.common.messages.InventoryCommand.Item;
+import dev.orderflow.common.messages.InventoryCommand.ReleaseStock;
 import dev.orderflow.common.messages.InventoryCommand.ReserveStock;
 import dev.orderflow.common.messages.InventoryReply;
 import dev.orderflow.common.messages.InventoryReply.PricedItem;
 import dev.orderflow.common.messages.InventoryReply.StockRejected;
+import dev.orderflow.common.messages.InventoryReply.StockReleased;
 import dev.orderflow.common.messages.InventoryReply.StockReserved;
 import dev.orderflow.inventory.product.Product;
 import dev.orderflow.inventory.product.ProductRepository;
@@ -51,6 +53,28 @@ public class ReservationService {
         log.info("Order {}: {}", command.orderId(), reservation.getStatus());
     }
 
+    /** Gives the stock back once, however often the command arrives. */
+    @Transactional
+    public void release(ReleaseStock command) {
+        Reservation reservation = reservations.findById(command.orderId())
+                .orElseGet(() -> reservations.save(Reservation.releasedBeforeReserving(command.orderId())));
+
+        if (reservation.getStatus() == ReservationStatus.RESERVED) {
+            giveBack(reservation.getItems());
+        }
+        reservation.markReleased();
+
+        publisher.publishAfterCommit(Topics.INVENTORY_REPLIES, command.orderId(), toReply(reservation));
+        log.info("Order {}: {}", command.orderId(), reservation.getStatus());
+    }
+
+    private void giveBack(List<ReservationItem> items) {
+        Map<String, Integer> quantityById = items.stream()
+                .collect(Collectors.toMap(ReservationItem::productId, ReservationItem::quantity));
+        stock.findAllById(quantityById.keySet())
+                .forEach(itemStock -> itemStock.giveBack(quantityById.get(itemStock.getProductId())));
+    }
+
     private Reservation decide(ReserveStock command) {
         List<String> productIds = command.items().stream().map(Item::productId).toList();
         Map<String, Product> productById = products.findAllById(productIds).stream()
@@ -84,6 +108,7 @@ public class ReservationService {
                     .map(item -> new PricedItem(item.productId(), item.quantity(), item.unitPrice()))
                     .toList());
             case REJECTED -> new StockRejected(reservation.getOrderId(), reservation.getRejectReason());
+            case RELEASED -> new StockReleased(reservation.getOrderId());
         };
     }
 }

@@ -10,7 +10,8 @@ import java.util.UUID;
 @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, property = "type")
 @JsonSubTypes({
         @JsonSubTypes.Type(value = InventoryReply.StockReserved.class, name = "StockReserved"),
-        @JsonSubTypes.Type(value = InventoryReply.StockRejected.class, name = "StockRejected")
+        @JsonSubTypes.Type(value = InventoryReply.StockRejected.class, name = "StockRejected"),
+        @JsonSubTypes.Type(value = InventoryReply.StockReleased.class, name = "StockReleased")
 })
 public sealed interface InventoryReply {
 
@@ -21,6 +22,9 @@ public sealed interface InventoryReply {
     }
 
     record StockRejected(UUID orderId, String reason) implements InventoryReply {
+    }
+
+    record StockReleased(UUID orderId) implements InventoryReply {
     }
 
     record PricedItem(String productId, int quantity, BigDecimal unitPrice) {

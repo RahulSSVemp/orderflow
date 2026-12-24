@@ -1,5 +1,5 @@
 package dev.orderflow.inventory.reservation;
 
 public enum ReservationStatus {
-    RESERVED, REJECTED
+    RESERVED, REJECTED, RELEASED
 }

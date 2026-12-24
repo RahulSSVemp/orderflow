@@ -5,14 +5,25 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
 import dev.orderflow.common.kafka.Topics;
+import dev.orderflow.common.messages.InventoryCommand;
 import dev.orderflow.common.messages.InventoryCommand.Item;
+import dev.orderflow.common.messages.InventoryCommand.ReleaseStock;
 import dev.orderflow.common.messages.InventoryCommand.ReserveStock;
 import dev.orderflow.common.messages.InventoryReply;
 import dev.orderflow.common.messages.InventoryReply.PricedItem;
 import dev.orderflow.common.messages.InventoryReply.StockRejected;
+import dev.orderflow.common.messages.InventoryReply.StockReleased;
 import dev.orderflow.common.messages.InventoryReply.StockReserved;
+import dev.orderflow.common.messages.PaymentCommand;
+import dev.orderflow.common.messages.PaymentCommand.CancelPayment;
+import dev.orderflow.common.messages.PaymentCommand.ChargePayment;
+import dev.orderflow.common.messages.PaymentReply;
+import dev.orderflow.common.messages.PaymentReply.PaymentCancelled;
+import dev.orderflow.common.messages.PaymentReply.PaymentCharged;
+import dev.orderflow.common.messages.PaymentReply.PaymentDeclined;
 import dev.orderflow.order.api.CreateOrderRequest;
 import dev.orderflow.order.api.OrderResponse;
+import dev.orderflow.order.saga.OrderSagaOrchestrator;
 import dev.orderflow.testsupport.Infrastructure;
 import dev.orderflow.testsupport.KafkaTestClient;
 import java.math.BigDecimal;
@@ -31,7 +42,7 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.client.RestTestClient;
 
-/** Real order-service, Postgres and Kafka. The test plays the part of inventory-service. */
+/** Real order-service, Postgres and Kafka. The test plays inventory-service and payment-service. */
 @SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT)
 class OrderSagaIT {
 
@@ -46,6 +57,9 @@ class OrderSagaIT {
 
     @Autowired
     JdbcTemplate jdbc;
+
+    @Autowired
+    OrderSagaOrchestrator saga;
 
     RestTestClient http;
     KafkaTestClient kafka;
@@ -64,22 +78,80 @@ class OrderSagaIT {
         assertThat(order.totalAmount()).isNull();
         assertThat(sagaState(order.id())).isEqualTo("RESERVING_STOCK");
 
-        ReserveStock command = kafka.awaitMessages(
-                Topics.INVENTORY_COMMANDS, order.id(), ReserveStock.class, 1).getFirst();
+        ReserveStock command = (ReserveStock) inventoryCommands(order.id(), 1).getFirst();
         assertThat(command.items()).containsExactly(new Item("keyboard", 2));
     }
 
     @Test
-    void orderIsConfirmedWithTotalWhenStockIsReserved() {
+    void orderIsConfirmedOnceStockIsReservedAndPaymentIsCharged() {
         OrderResponse order = createOrder(
                 new CreateOrderRequest.Item("keyboard", 2), new CreateOrderRequest.Item("mouse", 1));
 
         reply(stockReserved(order));
 
+        ChargePayment charge = (ChargePayment) paymentCommands(order.id(), 1).getFirst();
+        assertThat(charge.amount()).isEqualByComparingTo("119.99"); // 2 x 49.99 + 20.01
+        assertThat(getOrder(order.id()).status()).isEqualTo(OrderStatus.PENDING);
+
+        reply(new PaymentCharged(order.id()));
+
         OrderResponse confirmed = awaitStatus(order.id(), OrderStatus.CONFIRMED);
-        assertThat(confirmed.totalAmount()).isEqualByComparingTo("119.99"); // 2 x 49.99 + 20.01
+        assertThat(confirmed.totalAmount()).isEqualByComparingTo("119.99");
         assertThat(confirmed.items().getFirst().unitPrice()).isEqualByComparingTo("49.99");
         assertThat(sagaState(order.id())).isEqualTo("COMPLETED");
+    }
+
+    @Test
+    void declinedPaymentReleasesStockBeforeTheOrderIsCancelled() {
+        OrderResponse order = createOrder(new CreateOrderRequest.Item("keyboard", 2));
+        reply(stockReserved(order));
+        paymentCommands(order.id(), 1);
+
+        reply(new PaymentDeclined(order.id(), "Payment declined"));
+
+        assertThat(inventoryCommands(order.id(), 2).getLast()).isEqualTo(new ReleaseStock(order.id()));
+        assertThat(getOrder(order.id()).status()).isEqualTo(OrderStatus.PENDING);
+        assertThat(sagaState(order.id())).isEqualTo("RELEASING_STOCK");
+
+        reply(new StockReleased(order.id()));
+
+        OrderResponse cancelled = awaitStatus(order.id(), OrderStatus.CANCELLED);
+        assertThat(cancelled.cancellationReason()).isEqualTo("Payment declined");
+    }
+
+    @Test
+    void timedOutPaymentIsCancelledBeforeStockIsReleased() {
+        OrderResponse order = createOrder(new CreateOrderRequest.Item("keyboard", 2));
+        reply(stockReserved(order));
+        paymentCommands(order.id(), 1);
+
+        saga.onPaymentTimeout(order.id());
+
+        assertThat(paymentCommands(order.id(), 2).getLast()).isEqualTo(new CancelPayment(order.id()));
+
+        // The charge had worked after all, and its reply is late. It must not confirm the order.
+        reply(new PaymentCharged(order.id()));
+        reply(new PaymentCancelled(order.id()));
+
+        assertThat(inventoryCommands(order.id(), 2).getLast()).isEqualTo(new ReleaseStock(order.id()));
+        reply(new StockReleased(order.id()));
+
+        OrderResponse cancelled = awaitStatus(order.id(), OrderStatus.CANCELLED);
+        assertThat(cancelled.cancellationReason()).isEqualTo("Payment timed out");
+    }
+
+    @Test
+    void timeoutAfterThePaymentWasChargedChangesNothing() {
+        OrderResponse order = createOrder(new CreateOrderRequest.Item("keyboard", 1));
+        reply(stockReserved(order));
+        paymentCommands(order.id(), 1);
+        reply(new PaymentCharged(order.id()));
+        awaitStatus(order.id(), OrderStatus.CONFIRMED);
+
+        saga.onPaymentTimeout(order.id());
+
+        assertThat(sagaState(order.id())).isEqualTo("COMPLETED");
+        assertThat(getOrder(order.id()).status()).isEqualTo(OrderStatus.CONFIRMED);
     }
 
     @Test
@@ -154,6 +226,18 @@ class OrderSagaIT {
 
     private void reply(InventoryReply reply) {
         kafka.send(Topics.INVENTORY_REPLIES, reply.orderId(), reply);
+    }
+
+    private void reply(PaymentReply reply) {
+        kafka.send(Topics.PAYMENT_REPLIES, reply.orderId(), reply);
+    }
+
+    private List<InventoryCommand> inventoryCommands(UUID orderId, int count) {
+        return kafka.awaitMessages(Topics.INVENTORY_COMMANDS, orderId, InventoryCommand.class, count);
+    }
+
+    private List<PaymentCommand> paymentCommands(UUID orderId, int count) {
+        return kafka.awaitMessages(Topics.PAYMENT_COMMANDS, orderId, PaymentCommand.class, count);
     }
 
     private StockReserved stockReserved(OrderResponse order) {

@@ -2,6 +2,7 @@ package dev.orderflow.inventory.reservation;
 
 import dev.orderflow.common.kafka.Topics;
 import dev.orderflow.common.messages.InventoryCommand;
+import dev.orderflow.common.messages.InventoryCommand.ReleaseStock;
 import dev.orderflow.common.messages.InventoryCommand.ReserveStock;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Component;
@@ -22,6 +23,7 @@ public class InventoryCommandListener {
     public void onMessage(String body) {
         switch (json.readValue(body, InventoryCommand.class)) {
             case ReserveStock command -> reservations.reserve(command);
+            case ReleaseStock command -> reservations.release(command);
         }
     }
 }
