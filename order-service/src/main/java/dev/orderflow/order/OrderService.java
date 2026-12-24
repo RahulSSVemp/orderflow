@@ -2,10 +2,12 @@ package dev.orderflow.order;
 
 import dev.orderflow.order.api.CreateOrderRequest;
 import dev.orderflow.order.api.OrderResponse;
+import dev.orderflow.order.api.OrderSummary;
 import dev.orderflow.order.saga.OrderSagaOrchestrator;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -54,6 +56,14 @@ public class OrderService {
         return transaction.execute(status -> orders.findById(orderId)
                 .map(OrderResponse::from)
                 .orElseThrow(() -> new OrderNotFoundException(orderId)));
+    }
+
+    /** The latest 100 orders, of one customer or of everyone if no customer is given. */
+    public List<OrderSummary> findLatest(String customerId) {
+        List<Order> latest = customerId == null
+                ? orders.findTop100ByOrderByCreatedAtDesc()
+                : orders.findTop100ByCustomerIdOrderByCreatedAtDesc(customerId);
+        return latest.stream().map(OrderSummary::from).toList();
     }
 
     /** Saves the order, its saga state and the first command together, so none exists without the others. */

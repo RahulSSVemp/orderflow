@@ -8,6 +8,7 @@ import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
 import java.math.BigDecimal;
+import java.util.List;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -47,6 +48,11 @@ public class ProductController {
     @ResponseStatus(HttpStatus.CREATED)
     public ProductDetails create(@Valid @RequestBody CreateProductRequest request) {
         return products.create(request.id(), request.name(), request.price(), request.initialStock());
+    }
+
+    @GetMapping
+    public List<ProductWithStock> list() {
+        return products.findAll();
     }
 
     @GetMapping("/{id}")

@@ -22,4 +22,7 @@ public interface OrderSagaRepository extends JpaRepository<OrderSaga, UUID> {
 
     @Query("select s.orderId from OrderSaga s where s.deadlineAt < :now order by s.deadlineAt")
     List<UUID> findOverdue(Instant now, Limit limit);
+
+    @Query("select s from OrderSaga s left join fetch s.steps where s.orderId = :orderId")
+    Optional<OrderSaga> findWithSteps(UUID orderId);
 }

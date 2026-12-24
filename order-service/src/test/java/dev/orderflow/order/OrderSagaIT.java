@@ -147,6 +147,14 @@ class OrderSagaIT {
 
         OrderResponse cancelled = awaitStatus(order.id(), OrderStatus.CANCELLED);
         assertThat(cancelled.cancellationReason()).isEqualTo("Payment timed out");
+
+        // Every state is on record, in order.
+        http.get().uri("/orders/{id}/saga", order.id()).exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.failureReason").isEqualTo("Payment timed out")
+                .jsonPath("$.steps[*].state").isEqualTo(List.of("RESERVING_STOCK", "CHARGING_PAYMENT",
+                        "CANCELLING_PAYMENT", "RELEASING_STOCK", "CANCELLED"));
     }
 
     @Test
@@ -348,8 +356,22 @@ class OrderSagaIT {
     }
 
     @Test
+    void ordersOfOneCustomerAreListedNewestFirst() {
+        String customer = "customer-" + UUID.randomUUID();
+        var items = List.of(new CreateOrderRequest.Item("keyboard", 1));
+        UUID first = createOrder(UUID.randomUUID().toString(), new CreateOrderRequest(customer, items)).id();
+        UUID second = createOrder(UUID.randomUUID().toString(), new CreateOrderRequest(customer, items)).id();
+
+        http.get().uri("/orders?customerId={id}", customer).exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$[*].id").isEqualTo(List.of(second.toString(), first.toString()));
+    }
+
+    @Test
     void unknownOrderReturns404() {
         http.get().uri("/orders/{id}", UUID.randomUUID()).exchange().expectStatus().isNotFound();
+        http.get().uri("/orders/{id}/saga", UUID.randomUUID()).exchange().expectStatus().isNotFound();
     }
 
     @Test

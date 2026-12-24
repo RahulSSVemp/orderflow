@@ -16,6 +16,7 @@ import dev.orderflow.inventory.product.ProductController.CreateProductRequest;
 import dev.orderflow.inventory.product.ProductController.StockResponse;
 import dev.orderflow.inventory.product.ProductController.UpdateProductRequest;
 import dev.orderflow.inventory.product.ProductDetails;
+import dev.orderflow.inventory.product.ProductWithStock;
 import dev.orderflow.inventory.reservation.ReservationService;
 import dev.orderflow.testsupport.Infrastructure;
 import dev.orderflow.testsupport.KafkaTestClient;
@@ -258,6 +259,18 @@ class InventoryServiceIT {
         } finally {
             docker.unpauseContainerCmd(container).exec();
         }
+    }
+
+    @Test
+    void productListIncludesTheStock() {
+        String id = createProduct("10.00", 7);
+
+        List<ProductWithStock> products = http.get().uri("/products").exchange()
+                .expectStatus().isOk()
+                .expectBody(new ParameterizedTypeReference<List<ProductWithStock>>() {
+                }).returnResult().getResponseBody();
+
+        assertThat(products).contains(new ProductWithStock(id, "Test product", new BigDecimal("10.00"), 7));
     }
 
     @Test
