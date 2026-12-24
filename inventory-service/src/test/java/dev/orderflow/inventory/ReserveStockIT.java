@@ -1,0 +1,127 @@
+package dev.orderflow.inventory;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import dev.orderflow.common.kafka.Topics;
+import dev.orderflow.common.messages.InventoryCommand.Item;
+import dev.orderflow.common.messages.InventoryCommand.ReserveStock;
+import dev.orderflow.common.messages.InventoryReply;
+import dev.orderflow.common.messages.InventoryReply.StockRejected;
+import dev.orderflow.common.messages.InventoryReply.StockReserved;
+import dev.orderflow.inventory.product.ProductController.CreateProductRequest;
+import dev.orderflow.inventory.product.ProductController.StockResponse;
+import dev.orderflow.testsupport.Infrastructure;
+import dev.orderflow.testsupport.KafkaTestClient;
+import java.math.BigDecimal;
+import java.util.List;
+import java.util.UUID;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
+import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.http.MediaType;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.web.servlet.client.RestTestClient;
+
+/** Real inventory-service, Postgres and Kafka. The test plays the part of order-service. */
+@SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT)
+class ReserveStockIT {
+
+    @DynamicPropertySource
+    static void infrastructure(DynamicPropertyRegistry registry) {
+        registry.add("spring.datasource.url", Infrastructure.POSTGRES::getJdbcUrl);
+        registry.add("spring.kafka.bootstrap-servers", Infrastructure.KAFKA::getBootstrapServers);
+    }
+
+    @LocalServerPort
+    int port;
+
+    RestTestClient http;
+    KafkaTestClient kafka;
+    UUID orderId = UUID.randomUUID();
+
+    @BeforeEach
+    void setUp() {
+        http = RestTestClient.bindToServer().baseUrl("http://localhost:" + port).build();
+        kafka = new KafkaTestClient(Infrastructure.KAFKA.getBootstrapServers());
+    }
+
+    @Test
+    void reservesStockAndRepliesWithPrices() {
+        String keyboard = createProduct("49.99", 10);
+
+        send(new Item(keyboard, 3));
+
+        StockReserved reply = (StockReserved) awaitReplies(1).getFirst();
+        assertThat(reply.items()).singleElement().satisfies(item -> {
+            assertThat(item.quantity()).isEqualTo(3);
+            assertThat(item.unitPrice()).isEqualByComparingTo("49.99");
+        });
+        assertThat(availableStock(keyboard)).isEqualTo(7);
+    }
+
+    @Test
+    void rejectsTheWholeOrderWhenOneItemIsShort() {
+        String plenty = createProduct("10.00", 10);
+        String scarce = createProduct("10.00", 1);
+
+        send(new Item(plenty, 2), new Item(scarce, 2));
+
+        StockRejected reply = (StockRejected) awaitReplies(1).getFirst();
+        assertThat(reply.reason()).isEqualTo("Not enough stock: " + scarce);
+        assertThat(availableStock(plenty)).isEqualTo(10);
+        assertThat(availableStock(scarce)).isEqualTo(1);
+    }
+
+    @Test
+    void rejectsUnknownProduct() {
+        send(new Item("does-not-exist", 1));
+
+        StockRejected reply = (StockRejected) awaitReplies(1).getFirst();
+        assertThat(reply.reason()).isEqualTo("Unknown product: does-not-exist");
+    }
+
+    @Test
+    void sameCommandDeliveredTwiceTakesStockOnce() {
+        String keyboard = createProduct("49.99", 10);
+
+        send(new Item(keyboard, 3));
+        send(new Item(keyboard, 3));
+
+        List<InventoryReply> replies = awaitReplies(2);
+        assertThat(replies).allMatch(StockReserved.class::isInstance);
+        assertThat(availableStock(keyboard)).isEqualTo(7);
+    }
+
+    @Test
+    void duplicateProductReturns409() {
+        String id = createProduct("1.00", 1);
+        http.post().uri("/products").contentType(MediaType.APPLICATION_JSON)
+                .body(new CreateProductRequest(id, "Again", BigDecimal.ONE, 1))
+                .exchange().expectStatus().isEqualTo(409);
+    }
+
+    private String createProduct(String price, int stock) {
+        String id = "product-" + UUID.randomUUID();
+        http.post().uri("/products").contentType(MediaType.APPLICATION_JSON)
+                .body(new CreateProductRequest(id, "Test product", new BigDecimal(price), stock))
+                .exchange().expectStatus().isCreated();
+        return id;
+    }
+
+    private int availableStock(String productId) {
+        return http.get().uri("/products/{id}/stock", productId).exchange()
+                .expectStatus().isOk()
+                .expectBody(StockResponse.class).returnResult().getResponseBody().available();
+    }
+
+    private void send(Item... items) {
+        kafka.send(Topics.INVENTORY_COMMANDS, orderId, new ReserveStock(orderId, List.of(items)));
+    }
+
+    private List<InventoryReply> awaitReplies(int count) {
+        return kafka.awaitMessages(Topics.INVENTORY_REPLIES, orderId, InventoryReply.class, count);
+    }
+}
