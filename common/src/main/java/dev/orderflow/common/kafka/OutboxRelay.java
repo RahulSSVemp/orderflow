@@ -1,5 +1,6 @@
 package dev.orderflow.common.kafka;
 
+import dev.orderflow.common.correlation.CorrelationId;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -34,7 +35,8 @@ public class OutboxRelay {
         this.kafka = kafka;
     }
 
-    private record OutboxRow(long id, String messageId, String topic, String messageKey, String body) {
+    private record OutboxRow(long id, String messageId, String correlationId, String topic,
+                             String messageKey, String body) {
     }
 
     /** SKIP LOCKED lets several instances run at once: each takes rows the others are not holding. */
@@ -42,7 +44,7 @@ public class OutboxRelay {
     @Transactional
     public void publishPending() {
         List<OutboxRow> rows = jdbc.sql("""
-                        SELECT id, message_id, topic, message_key, body FROM outbox
+                        SELECT id, message_id, correlation_id, topic, message_key, body FROM outbox
                         WHERE published_at IS NULL ORDER BY id LIMIT ?
                         FOR UPDATE SKIP LOCKED""")
                 .param(BATCH_SIZE)
@@ -59,7 +61,10 @@ public class OutboxRelay {
     private boolean send(OutboxRow row) {
         var record = new ProducerRecord<>(row.topic(), row.messageKey(), row.body());
         record.headers().add(MessageHeaders.MESSAGE_ID, row.messageId().getBytes(StandardCharsets.UTF_8));
-        try {
+        if (row.correlationId() != null) {
+            record.headers().add(CorrelationId.KAFKA_HEADER, row.correlationId().getBytes(StandardCharsets.UTF_8));
+        }
+        try (var ignored = CorrelationId.use(row.correlationId())) {
             kafka.send(record).get(15, TimeUnit.SECONDS);
             log.info("Sent to {}: {}", row.topic(), row.body());
             return true;

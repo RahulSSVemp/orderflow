@@ -7,6 +7,7 @@ import static dev.orderflow.order.saga.SagaState.COMPLETED;
 import static dev.orderflow.order.saga.SagaState.RELEASING_STOCK;
 import static dev.orderflow.order.saga.SagaState.RESERVING_STOCK;
 
+import dev.orderflow.common.correlation.CorrelationId;
 import dev.orderflow.common.kafka.MessagePublisher;
 import dev.orderflow.common.kafka.Topics;
 import dev.orderflow.common.messages.InventoryCommand.Item;
@@ -71,7 +72,7 @@ public class OrderSagaOrchestrator {
     /** Joins the transaction that creates the order. */
     @Transactional
     public void start(Order order) {
-        OrderSaga saga = new OrderSaga(order.getId());
+        OrderSaga saga = new OrderSaga(order.getId(), CorrelationId.current());
         saga.waitIn(RESERVING_STOCK, properties.stepTimeout());
         sagas.save(saga);
 
@@ -117,7 +118,13 @@ public class OrderSagaOrchestrator {
         if (!saga.isOverdue()) {
             return; // a reply, or another instance, moved the saga on just before us
         }
-        log.warn("Order {}: no reply in time while {}", orderId, saga.getState());
+        try (var ignored = CorrelationId.use(saga.getCorrelationId())) {
+            log.warn("Order {}: no reply in time while {}", orderId, saga.getState());
+            giveUpOnCurrentStep(saga);
+        }
+    }
+
+    private void giveUpOnCurrentStep(OrderSaga saga) {
         switch (saga.getState()) {
             case RESERVING_STOCK -> {
                 saga.failBecause("Stock reservation timed out");

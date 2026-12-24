@@ -4,9 +4,6 @@ spring:
     open-in-view: false          # no lazy loading outside a transaction
     hibernate:
       ddl-auto: validate         # Flyway owns the schema; Hibernate only checks it matches
-  mvc:
-    problemdetails:
-      enabled: true
   task:
     scheduling:
       pool:
@@ -31,6 +28,13 @@ spring:
     listener:
       concurrency: 3             # one thread per partition
       ack-mode: record           # commit the offset after each processed message
+
+logging:
+  structured:
+    format:
+      console: ${LOG_FORMAT:ecs} # one JSON object per line, including the correlation ID
+  level:
+    org.apache.kafka: warn       # its startup output hides everything else
 
 orderflow:
   outbox:

@@ -9,11 +9,10 @@ import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
 import java.math.BigDecimal;
 import org.springframework.http.HttpStatus;
-import org.springframework.http.ProblemDetail;
-import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.ResponseStatus;
@@ -30,11 +29,9 @@ public class ProductController {
             @Min(0) int initialStock) {
     }
 
-    public record ProductResponse(String id, String name, BigDecimal price) {
-
-        static ProductResponse from(Product product) {
-            return new ProductResponse(product.getId(), product.getName(), product.getPrice());
-        }
+    public record UpdateProductRequest(
+            @NotBlank @Size(max = 200) String name,
+            @NotNull @DecimalMin("0.00") @Digits(integer = 6, fraction = 2) BigDecimal price) {
     }
 
     public record StockResponse(String productId, int available) {
@@ -48,28 +45,22 @@ public class ProductController {
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
-    public ProductResponse create(@Valid @RequestBody CreateProductRequest request) {
-        return ProductResponse.from(products.create(
-                request.id(), request.name(), request.price(), request.initialStock()));
+    public ProductDetails create(@Valid @RequestBody CreateProductRequest request) {
+        return products.create(request.id(), request.name(), request.price(), request.initialStock());
     }
 
     @GetMapping("/{id}")
-    public ProductResponse get(@PathVariable String id) {
-        return ProductResponse.from(products.get(id));
+    public ProductDetails get(@PathVariable String id) {
+        return products.get(id);
+    }
+
+    @PutMapping("/{id}")
+    public ProductDetails update(@PathVariable String id, @Valid @RequestBody UpdateProductRequest request) {
+        return products.update(id, request.name(), request.price());
     }
 
     @GetMapping("/{id}/stock")
     public StockResponse stock(@PathVariable String id) {
         return new StockResponse(id, products.availableStock(id));
-    }
-
-    @ExceptionHandler
-    ProblemDetail handle(ProductNotFoundException e) {
-        return ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, e.getMessage());
-    }
-
-    @ExceptionHandler
-    ProblemDetail handle(ProductAlreadyExistsException e) {
-        return ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, e.getMessage());
     }
 }

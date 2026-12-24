@@ -1,11 +1,11 @@
 package dev.orderflow.common.deadletter;
 
+import dev.orderflow.common.correlation.CorrelationId;
 import dev.orderflow.common.kafka.MessageHeaders;
 import dev.orderflow.common.kafka.MessagePublisher;
 import dev.orderflow.common.kafka.Topics;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
-import java.util.Optional;
 import java.util.UUID;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.common.header.Header;
@@ -39,9 +39,10 @@ public class DeadLetterService {
         // The unique constraint on the topic position makes a second delivery harmless.
         jdbc.sql("""
                         INSERT INTO dead_letter
-                            (original_topic, message_id, message_key, body, error, dlt_partition, dlt_offset)
-                        VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING""")
-                .params(topic, header(record, MessageHeaders.MESSAGE_ID), storable(record.key()),
+                            (original_topic, message_id, correlation_id, message_key, body, error, dlt_partition, dlt_offset)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING""")
+                .params(topic, header(record, MessageHeaders.MESSAGE_ID),
+                        header(record, CorrelationId.KAFKA_HEADER), storable(record.key()),
                         storable(record.value()), error, record.partition(), record.offset())
                 .update();
         log.error("Dead letter from {}: {} because: {}", topic, record.value(), error);
@@ -54,19 +55,18 @@ public class DeadLetterService {
     /**
      * Puts the message back on its original topic, through the outbox. It keeps its message ID, so
      * if it was handled after all, the consumer skips it. If it fails again, it becomes a new dead letter.
-     *
-     * @return false if there is no such dead letter, or it was replayed before
      */
     @Transactional
-    public boolean replay(long id) {
-        Optional<DeadLetter> claimed = jdbc.sql("""
+    public void replay(long id) {
+        DeadLetter letter = jdbc.sql("""
                         UPDATE dead_letter SET replayed_at = now()
                         WHERE id = ? AND replayed_at IS NULL RETURNING *""")
-                .param(id).query(DeadLetter.class).optional();
-        claimed.ifPresent(letter -> publisher.publishRaw(letter.originalTopic(), letter.messageKey(),
+                .param(id).query(DeadLetter.class).optional()
+                .orElseThrow(() -> new DeadLetterNotReplayableException(id));
+
+        publisher.publishRaw(letter.originalTopic(), letter.messageKey(),
                 letter.messageId() != null ? letter.messageId() : UUID.randomUUID().toString(),
-                letter.body()));
-        return claimed.isPresent();
+                letter.correlationId(), letter.body());
     }
 
     private static String header(ConsumerRecord<String, String> record, String name) {

@@ -5,6 +5,7 @@ import org.apache.kafka.common.TopicPartition;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
 import org.springframework.kafka.listener.DefaultErrorHandler;
@@ -22,6 +23,8 @@ import tools.jackson.core.JacksonException;
 public class RetryConfig {
 
     private static final long DEAD_LETTER_RETRY_MS = 5000;
+    private static final long CONFLICT_RETRY_MS = 20;
+    private static final long CONFLICT_MAX_RETRIES = 50;
 
     @Bean
     DefaultErrorHandler errorHandler(KafkaTemplate<String, String> kafka,
@@ -36,10 +39,17 @@ public class RetryConfig {
         var handler = new DefaultErrorHandler(toDeadLetterTopic, backOff);
         // Unreadable JSON will not get better by waiting.
         handler.addNotRetryableExceptions(JacksonException.class);
-        // Dead letters have nowhere further to go. If saving one fails, keep trying.
-        handler.setBackOffFunction((record, exception) -> Topics.isDeadLetter(record.topic())
-                ? new FixedBackOff(DEAD_LETTER_RETRY_MS, FixedBackOff.UNLIMITED_ATTEMPTS)
-                : null);
+        handler.setBackOffFunction((record, exception) -> {
+            // Dead letters have nowhere further to go. If saving one fails, keep trying.
+            if (Topics.isDeadLetter(record.topic())) {
+                return new FixedBackOff(DEAD_LETTER_RETRY_MS, FixedBackOff.UNLIMITED_ATTEMPTS);
+            }
+            // Someone else changed the same row first. That is normal, and is worth trying again at once.
+            if (exception.getCause() instanceof OptimisticLockingFailureException) {
+                return new FixedBackOff(CONFLICT_RETRY_MS, CONFLICT_MAX_RETRIES);
+            }
+            return null; // the exponential back-off above
+        });
         return handler;
     }
 }

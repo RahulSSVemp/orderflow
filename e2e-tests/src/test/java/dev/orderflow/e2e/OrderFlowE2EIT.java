@@ -5,11 +5,15 @@ import static org.awaitility.Awaitility.await;
 
 import dev.orderflow.testsupport.Infrastructure;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -49,7 +53,7 @@ class OrderFlowE2EIT {
     }
 
     @Test
-    void orderIsConfirmedAndStockGoesDown() {
+    void orderIsConfirmedAndStockGoesDown() throws Exception {
         String product = createProduct(5);
 
         String orderId = createOrder(product, 2);
@@ -57,6 +61,35 @@ class OrderFlowE2EIT {
         Map<String, Object> order = awaitStatus(orderId, "CONFIRMED");
         assertThat(order.get("totalAmount")).isEqualTo(50.0);
         assertThat(availableStock(product)).isEqualTo(3);
+
+        // The ID sent by the client reached every service: each one put it on its own messages.
+        for (String schema : List.of("orders", "inventory", "payment")) {
+            assertThat(sql("SELECT DISTINCT correlation_id FROM " + schema + ".outbox WHERE message_key = '"
+                    + orderId + "'")).as(schema).isEqualTo("trace-" + product);
+        }
+    }
+
+    @Test
+    void hundredConcurrentOrdersForFortyItemsConfirmExactlyForty() throws Exception {
+        String product = createProduct(40);
+        List<String> orderIds = new ArrayList<>();
+
+        try (var threads = Executors.newFixedThreadPool(100)) {
+            Callable<String> order = () -> createOrder(product, 1);
+            for (var result : threads.invokeAll(Collections.nCopies(100, order))) {
+                orderIds.add(result.get());
+            }
+        }
+
+        String ids = "('" + String.join("','", orderIds) + "')";
+        String countByStatus = "SELECT status, count(*) FROM orders.orders WHERE id::text IN " + ids
+                + " GROUP BY status ORDER BY status";
+        await().atMost(Duration.ofSeconds(60)).until(() -> !sql(countByStatus).contains("PENDING"));
+
+        assertThat(sql(countByStatus)).isEqualTo("CANCELLED|60\nCONFIRMED|40");
+        assertThat(availableStock(product)).isZero();
+        assertThat(sql("SELECT count(*) FROM payment.mock_provider_charge WHERE status = 'CHARGED'"
+                + " AND idempotency_key IN " + ids)).isEqualTo("40");
     }
 
     @Test
@@ -192,6 +225,7 @@ class OrderFlowE2EIT {
     private String createOrder(String productId, int quantity) {
         return (String) http.post().uri(orderService.url() + "/orders")
                 .header("Idempotency-Key", UUID.randomUUID().toString())
+                .header("X-Correlation-Id", "trace-" + productId)
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(Map.of("customerId", "customer-1",
                         "items", List.of(Map.of("productId", productId, "quantity", quantity))))

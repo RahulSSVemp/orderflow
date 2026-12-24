@@ -313,6 +313,41 @@ class OrderSagaIT {
     }
 
     @Test
+    void errorsNameTheInvalidFieldsAndCarryTheCorrelationId() {
+        http.post().uri("/orders")
+                .header("Idempotency-Key", "any").header("X-Correlation-Id", "test-123")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body("{\"customerId\":\"\",\"items\":[{\"productId\":\"keyboard\",\"quantity\":1}]}")
+                .exchange()
+                .expectStatus().isBadRequest()
+                .expectHeader().valueEquals("X-Correlation-Id", "test-123")
+                .expectBody()
+                .jsonPath("$.status").isEqualTo(400)
+                .jsonPath("$.errors[0].field").isEqualTo("customerId")
+                .jsonPath("$.correlationId").isEqualTo("test-123");
+    }
+
+    @Test
+    void unsafeCorrelationIdIsReplaced() {
+        http.get().uri("/orders/{id}", UUID.randomUUID()).header("X-Correlation-Id", "bad id {}")
+                .exchange()
+                .expectHeader().value("X-Correlation-Id", id -> assertThat(UUID.fromString(id)).isNotNull());
+    }
+
+    @Test
+    void messagesSentAfterATimeoutKeepTheCorrelationIdOfTheOrder() {
+        OrderResponse order = createOrder(new CreateOrderRequest.Item("keyboard", 1));
+
+        expireDeadline(order.id());
+        inventoryCommands(order.id(), 2);
+
+        List<String> ids = jdbc.queryForList(
+                "SELECT correlation_id FROM outbox WHERE message_key = ?", String.class, order.id().toString());
+        assertThat(ids).hasSize(2).doesNotContainNull();
+        assertThat(ids.getFirst()).isEqualTo(ids.getLast());
+    }
+
+    @Test
     void unknownOrderReturns404() {
         http.get().uri("/orders/{id}", UUID.randomUUID()).exchange().expectStatus().isNotFound();
     }

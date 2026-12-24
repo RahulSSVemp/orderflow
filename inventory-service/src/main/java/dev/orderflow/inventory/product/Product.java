@@ -23,6 +23,11 @@ public class Product {
         this.price = price;
     }
 
+    public void changeDetails(String name, BigDecimal price) {
+        this.name = name;
+        this.price = price;
+    }
+
     public String getId() {
         return id;
     }

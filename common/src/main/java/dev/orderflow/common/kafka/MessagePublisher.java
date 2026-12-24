@@ -1,5 +1,6 @@
 package dev.orderflow.common.kafka;
 
+import dev.orderflow.common.correlation.CorrelationId;
 import java.util.UUID;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
@@ -24,13 +25,16 @@ public class MessagePublisher {
     }
 
     public void publish(String topic, UUID orderId, Object message) {
-        publishRaw(topic, orderId.toString(), UUID.randomUUID().toString(), json.writeValueAsString(message));
+        publishRaw(topic, orderId.toString(), UUID.randomUUID().toString(), CorrelationId.current(),
+                json.writeValueAsString(message));
     }
 
-    /** For replays, which must keep the original message ID. */
-    public void publishRaw(String topic, String key, String messageId, String body) {
-        jdbc.sql("INSERT INTO outbox (message_id, topic, message_key, body) VALUES (?, ?, ?, ?)")
-                .params(messageId, topic, key, body)
+    /** For replays, which must keep the original IDs. */
+    public void publishRaw(String topic, String key, String messageId, String correlationId, String body) {
+        jdbc.sql("""
+                        INSERT INTO outbox (message_id, correlation_id, topic, message_key, body)
+                        VALUES (?, ?, ?, ?, ?)""")
+                .params(messageId, correlationId, topic, key, body)
                 .update();
     }
 }

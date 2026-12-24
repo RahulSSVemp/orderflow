@@ -27,14 +27,18 @@ public class OrderSaga {
     /** Undoing kept failing. The saga still continues if the missing reply arrives later. */
     private boolean needsAttention;
 
+    /** Kept for timeouts, which are not caused by a request or message that carries it. */
+    private String correlationId;
+
     private Instant updatedAt;
 
     protected OrderSaga() {
         // for JPA
     }
 
-    OrderSaga(UUID orderId) {
+    OrderSaga(UUID orderId, String correlationId) {
         this.orderId = orderId;
+        this.correlationId = correlationId;
     }
 
     /** Moves to a state that waits for a reply. */
@@ -81,6 +85,10 @@ public class OrderSaga {
 
     SagaState getState() {
         return state;
+    }
+
+    String getCorrelationId() {
+        return correlationId;
     }
 
     String getFailureReason() {

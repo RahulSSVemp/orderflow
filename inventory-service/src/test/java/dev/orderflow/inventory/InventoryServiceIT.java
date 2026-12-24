@@ -14,20 +14,32 @@ import dev.orderflow.common.messages.InventoryReply.StockReleased;
 import dev.orderflow.common.messages.InventoryReply.StockReserved;
 import dev.orderflow.inventory.product.ProductController.CreateProductRequest;
 import dev.orderflow.inventory.product.ProductController.StockResponse;
+import dev.orderflow.inventory.product.ProductController.UpdateProductRequest;
+import dev.orderflow.inventory.product.ProductDetails;
+import dev.orderflow.inventory.reservation.ReservationService;
 import dev.orderflow.testsupport.Infrastructure;
 import dev.orderflow.testsupport.KafkaTestClient;
+import dev.orderflow.testsupport.RedisInfrastructure;
 import java.math.BigDecimal;
 import java.time.Duration;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.core.ParameterizedTypeReference;
+import org.springframework.dao.OptimisticLockingFailureException;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.client.RestTestClient;
@@ -39,11 +51,22 @@ class InventoryServiceIT {
     @DynamicPropertySource
     static void infrastructure(DynamicPropertyRegistry registry) {
         registry.add("spring.datasource.url", Infrastructure.POSTGRES::getJdbcUrl);
+        registry.add("spring.data.redis.host", RedisInfrastructure.REDIS::getHost);
+        registry.add("spring.data.redis.port", RedisInfrastructure.REDIS::getFirstMappedPort);
         registry.add("spring.kafka.bootstrap-servers", Infrastructure.KAFKA::getBootstrapServers);
     }
 
     @LocalServerPort
     int port;
+
+    @Autowired
+    ReservationService reservations;
+
+    @Autowired
+    JdbcTemplate jdbc;
+
+    @Autowired
+    StringRedisTemplate redis;
 
     RestTestClient http;
     KafkaTestClient kafka;
@@ -167,6 +190,76 @@ class InventoryServiceIT {
         assertThat(availableStock(keyboard)).isEqualTo(10);
     }
 
+    /**
+     * Calls the service directly. Through Kafka at most three reservations run at once, one per
+     * partition, which would hardly test the locking.
+     */
+    @Test
+    void hundredParallelReservationsNeverOversell() throws Exception {
+        String product = createProduct("10.00", 40);
+        AtomicInteger conflicts = new AtomicInteger();
+        Callable<Void> reserveOne = () -> {
+            ReserveStock command = new ReserveStock(UUID.randomUUID(), List.of(new Item(product, 1)));
+            while (true) {
+                try {
+                    reservations.reserve(command);
+                    return null;
+                } catch (OptimisticLockingFailureException e) {
+                    conflicts.incrementAndGet(); // the Kafka listener would try again in the same way
+                }
+            }
+        };
+
+        try (var threads = Executors.newFixedThreadPool(100)) {
+            for (var result : threads.invokeAll(Collections.nCopies(100, reserveOne))) {
+                result.get();
+            }
+        }
+
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM reservation_item WHERE product_id = ?",
+                Integer.class, product)).isEqualTo(40);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM reservation WHERE reject_reason = ?",
+                Integer.class, "Not enough stock: " + product)).isEqualTo(60);
+        assertThat(availableStock(product)).isZero();
+        // Without conflicts the threads never really competed, and the test would prove nothing.
+        assertThat(conflicts.get()).isPositive();
+    }
+
+    @Test
+    void secondReadComesFromTheCacheAndAnUpdateRemovesIt() {
+        String id = createProduct("10.00", 1);
+        assertThat(getProduct(id).price()).isEqualByComparingTo("10.00");
+
+        // Changed behind the service's back, so only a cached answer still has the old price.
+        jdbc.update("UPDATE product SET price = 11 WHERE id = ?", id);
+        assertThat(getProduct(id).price()).isEqualByComparingTo("10.00");
+        assertThat(redis.getExpire("product:" + id)).isPositive();
+
+        http.put().uri("/products/{id}", id).contentType(MediaType.APPLICATION_JSON)
+                .body(new UpdateProductRequest("New name", new BigDecimal("12.00")))
+                .exchange().expectStatus().isOk();
+        assertThat(getProduct(id).price()).isEqualByComparingTo("12.00");
+        assertThat(getProduct(id).name()).isEqualTo("New name");
+    }
+
+    @Test
+    void productsCanBeReadAndUpdatedWhileRedisIsDown() {
+        String id = createProduct("10.00", 1);
+        var docker = RedisInfrastructure.REDIS.getDockerClient();
+        String container = RedisInfrastructure.REDIS.getContainerId();
+
+        docker.pauseContainerCmd(container).exec();
+        try {
+            assertThat(getProduct(id).price()).isEqualByComparingTo("10.00");
+            http.put().uri("/products/{id}", id).contentType(MediaType.APPLICATION_JSON)
+                    .body(new UpdateProductRequest("New name", new BigDecimal("12.00")))
+                    .exchange().expectStatus().isOk();
+            assertThat(getProduct(id).price()).isEqualByComparingTo("12.00");
+        } finally {
+            docker.unpauseContainerCmd(container).exec();
+        }
+    }
+
     @Test
     void duplicateProductReturns409() {
         String id = createProduct("1.00", 1);
@@ -181,6 +274,12 @@ class InventoryServiceIT {
                 .body(new CreateProductRequest(id, "Test product", new BigDecimal(price), stock))
                 .exchange().expectStatus().isCreated();
         return id;
+    }
+
+    private ProductDetails getProduct(String id) {
+        return http.get().uri("/products/{id}", id).exchange()
+                .expectStatus().isOk()
+                .expectBody(ProductDetails.class).returnResult().getResponseBody();
     }
 
     private int availableStock(String productId) {

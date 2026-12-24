@@ -1,8 +1,11 @@
 package dev.orderflow.order;
 
-public class IdempotencyKeyReusedException extends RuntimeException {
+import dev.orderflow.common.web.ApiException;
+import org.springframework.http.HttpStatus;
+
+public class IdempotencyKeyReusedException extends ApiException {
 
     public IdempotencyKeyReusedException() {
-        super("This Idempotency-Key was already used for a different request");
+        super(HttpStatus.UNPROCESSABLE_CONTENT, "This Idempotency-Key was already used for a different request");
     }
 }

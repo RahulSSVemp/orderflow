@@ -1,8 +1,11 @@
 package dev.orderflow.inventory.product;
 
-public class ProductNotFoundException extends RuntimeException {
+import dev.orderflow.common.web.ApiException;
+import org.springframework.http.HttpStatus;
+
+public class ProductNotFoundException extends ApiException {
 
     public ProductNotFoundException(String id) {
-        super("Product " + id + " does not exist");
+        super(HttpStatus.NOT_FOUND, "Product " + id + " does not exist");
     }
 }

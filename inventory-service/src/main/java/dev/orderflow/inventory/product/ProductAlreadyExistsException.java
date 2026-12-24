@@ -1,8 +1,11 @@
 package dev.orderflow.inventory.product;
 
-public class ProductAlreadyExistsException extends RuntimeException {
+import dev.orderflow.common.web.ApiException;
+import org.springframework.http.HttpStatus;
+
+public class ProductAlreadyExistsException extends ApiException {
 
     public ProductAlreadyExistsException(String id) {
-        super("Product " + id + " already exists");
+        super(HttpStatus.CONFLICT, "Product " + id + " already exists");
     }
 }

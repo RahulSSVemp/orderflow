@@ -1,5 +1,22 @@
-# Infrastructure for local development. Start with: docker compose up -d --wait
+# Infrastructure only:  docker compose up -d --wait
+# Everything:           mvn package -DskipTests && docker compose --profile apps up -d --build --wait
 name: orderflow
+
+x-service: &service
+  profiles: [apps]
+  depends_on:
+    postgres: { condition: service_healthy }
+    kafka: { condition: service_healthy }
+    redis: { condition: service_healthy }
+
+x-service-environment: &service-environment
+  DB_URL: jdbc:postgresql://postgres:5432/orderflow
+  KAFKA_BOOTSTRAP_SERVERS: kafka:19092
+
+x-service-healthcheck: &service-healthcheck
+  interval: 3s
+  timeout: 5s
+  retries: 40
 
 services:
   postgres:
@@ -43,6 +60,53 @@ services:
       interval: 5s
       timeout: 15s
       retries: 20
+
+  redis:
+    image: redis:8.12.2-alpine
+    # Only a cache: nothing is saved to disk, and the least used entries go first when it is full.
+    command: redis-server --save "" --maxmemory 64mb --maxmemory-policy allkeys-lru
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      retries: 20
+
+  order-service:
+    <<: *service
+    build:
+      context: ./order-service
+      dockerfile: ../infra/service.Dockerfile
+    ports: ["8081:8081"]
+    environment:
+      <<: *service-environment
+    healthcheck:
+      <<: *service-healthcheck
+      test: ["CMD", "curl", "-fs", "http://localhost:8081/actuator/health"]
+
+  inventory-service:
+    <<: *service
+    build:
+      context: ./inventory-service
+      dockerfile: ../infra/service.Dockerfile
+    ports: ["8082:8082"]
+    environment:
+      <<: *service-environment
+      REDIS_HOST: redis
+    healthcheck:
+      <<: *service-healthcheck
+      test: ["CMD", "curl", "-fs", "http://localhost:8082/actuator/health"]
+
+  payment-service:
+    <<: *service
+    build:
+      context: ./payment-service
+      dockerfile: ../infra/service.Dockerfile
+    ports: ["8083:8083"]
+    environment:
+      <<: *service-environment
+    healthcheck:
+      <<: *service-healthcheck
+      test: ["CMD", "curl", "-fs", "http://localhost:8083/actuator/health"]
 
 volumes:
   postgres-data:

@@ -1,6 +1,7 @@
 package dev.orderflow.e2e;
 
 import dev.orderflow.testsupport.Infrastructure;
+import dev.orderflow.testsupport.RedisInfrastructure;
 import java.io.File;
 import java.io.IOException;
 import java.net.ServerSocket;
@@ -56,6 +57,8 @@ class ServiceProcess {
         builder.environment().putAll(Map.of(
                 "SAGA_STEP_TIMEOUT", "2m", // longer than the restarts in these tests take
                 "SERVER_PORT", String.valueOf(port),
+                "REDIS_HOST", RedisInfrastructure.REDIS.getHost(),
+                "REDIS_PORT", String.valueOf(RedisInfrastructure.REDIS.getFirstMappedPort()),
                 "DB_URL", Infrastructure.POSTGRES.getJdbcUrl(),
                 "KAFKA_BOOTSTRAP_SERVERS", Infrastructure.KAFKA.getBootstrapServers()));
         process = builder.start();
